@@ -818,7 +818,7 @@ foreach ($sec in $sections) {
         $tile.ContextMenu = $ctx
         $tile.Add_MouseEnter({ param($s, $e) $s.Background = $bgCardHover; if ($script:focusTile -ne $s) { $s.BorderBrush = $bdCardHover } })
         $tile.Add_MouseLeave({ param($s, $e) $s.Background = $bgCard; if ($script:focusTile -ne $s) { $s.BorderBrush = $bdCard; $s.BorderThickness = '1' } })
-        $tile.Add_MouseLeftButtonUp({ param($s, $e) try { Start-Process -FilePath $s.Tag } catch { }; if ($cfg.closeOnLaunch) { $win.Close() } })
+        $tile.Add_MouseLeftButtonUp({ param($s, $e) Start-Tool $s.Tag })
 
         $wrap.Children.Add($tile) | Out-Null
         $entry = [pscustomobject]@{ Tile = $tile; Name = "$rawName $name" }
@@ -1050,6 +1050,18 @@ function Ask-Text([string]$prompt, [string]$default = '') {
     $sh.Win.Add_Loaded({ $box.Focus() | Out-Null; $box.SelectAll() })
     [void]$sh.Win.ShowDialog()
     return $script:dialogText
+}
+
+# 启动失败不能装作没事：快捷方式指向的程序被删了、盘没插上，都要说清楚
+function Start-Tool([string]$path) {
+    if (-not $path) { return }
+    try {
+        Start-Process -FilePath $path
+    } catch {
+        Show-Msg ("启动失败：`n$path`n`n" + $_.Exception.Message) 'Error'
+        return
+    }
+    if ($cfg.closeOnLaunch) { $win.Close() }
 }
 
 function Recycle-File([string]$path) {
@@ -1667,9 +1679,7 @@ $win.Add_PreviewKeyDown({
             $vt = Get-VisibleTiles
             if ($vt.Count -gt 0) {
                 $i = if ($script:focusIdx -ge 0) { $script:focusIdx } else { 0 }
-                if ($i -lt $vt.Count) {
-                    try { Start-Process -FilePath $vt[$i].Tile.Tag } catch { }
-                }
+                if ($i -lt $vt.Count) { Start-Tool $vt[$i].Tile.Tag }
             }
             $e.Handled = $true
         }
@@ -1679,10 +1689,7 @@ $win.Add_PreviewKeyDown({
                 if ($e.Key -match '^(D|NumPad)([1-9])$') {
                     $idx = [int]$Matches[2] - 1
                     $vt = Get-VisibleTiles
-                    if ($idx -lt $vt.Count) {
-                        try { Start-Process -FilePath $vt[$idx].Tile.Tag } catch { }
-                        if ($cfg.closeOnLaunch) { $win.Close() }
-                    }
+                    if ($idx -lt $vt.Count) { Start-Tool $vt[$idx].Tile.Tag }
                     $e.Handled = $true
                 }
             }

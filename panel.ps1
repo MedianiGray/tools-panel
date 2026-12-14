@@ -21,6 +21,9 @@ $ErrorActionPreference = 'Stop'
 
 $here = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Definition }
 $cfgPath = Join-Path $here 'config.json'
+$script:version = '1.1.0'
+# 保存后自动重启时置 true，避免关窗回调把「正在退出」误当成用户拖过窗口
+$script:restarting = $false
 
 # ---------------------------------------------------------------- 默认配置
 
@@ -35,7 +38,12 @@ function New-DefaultConfig {
         # 图标磁盘缓存。实测在本机（SSD 缓存目录）收益只有几十毫秒，却让首次启动
         # 多出近一秒的写盘时间，所以默认关闭。工具特别多、盘又慢时可以打开试试。
         iconCache   = $false
-        window      = [ordered]@{ width = 880; height = 646; cornerRadius = 18; maxScreenRatio = 0.92 }
+        # left/top 留空＝每次居中；拖动过窗口后会把位置记进来，下次原样打开。
+        window      = [ordered]@{ width = 880; height = 646; cornerRadius = 18; maxScreenRatio = 0.92; left = $null; top = $null }
+        # 启动一个工具后是否顺手收掉面板。磁贴启动器的常规做法是收起，但连开几个时可以留 false。
+        closeOnLaunch = $false
+        # 直接丢在工具根目录下（没进任何子文件夹）的工具，归到这一组显示
+        ungrouped   = '未分组'
         tile        = [ordered]@{ width = 96; height = 104; icon = 34; radius = 11 }
         theme       = [ordered]@{
             background  = '#131317'
@@ -506,7 +514,7 @@ $map = [ordered]@{
     '@@CARD@@'  = $theme.card
     '@@HOVER@@' = $theme.cardHover
     '@@HINT@@'  = [string]$cfg.hint
-    '@@FOOT@@'  = [string]$cfg.footer
+    '@@FOOT@@'  = ([string]$cfg.footer + '   ·   v' + $script:version)
 }
 foreach ($k in $map.Keys) { $xaml = $xaml.Replace($k, $map[$k]) }
 
@@ -662,20 +670,53 @@ foreach ($fi in @(Get-ChildItem -LiteralPath $root -File -Recurse -Depth 1 -Erro
     [void]$fileMap[$pn].Add($fi)
 }
 
+# 自动识别：工具根目录下的每个子文件夹就是一个分组，不需要写进配置。
+# 配置里的组只负责排序和指定颜色；磁盘上多出来的文件夹照样会被收进来。
+$autoPalette = @('#4C8DFF', '#8C6BFF', '#FF8A3D', '#2FD4A0', '#FF5C8A', '#E0B44F', '#4FD1C5', '#9AA5B1')
+$autoColorIdx = 0
+function Get-GroupColor([string]$name) {
+    if ($colorMap.ContainsKey($name)) { return $colorMap[$name] }
+    $c = $autoPalette[$script:autoColorIdx % $autoPalette.Count]
+    $script:autoColorIdx++
+    return $c
+}
+
+function Sort-GroupFiles($files, $ord) {
+    if ($ord.Count -eq 0) { return @($files) }
+    return @($files | Sort-Object @{ Expression = { $i = [Array]::IndexOf($ord, $_.Name); if ($i -lt 0) { 9999 } else { $i } } }, Name)
+}
+
+$sections = New-Object System.Collections.ArrayList
 foreach ($dir in $groupDirs) {
     $files = @()
     if ($fileMap.ContainsKey($dir.FullName)) { $files = @($fileMap[$dir.FullName] | Sort-Object Name) }
     # 自定义页调整过的组内顺序优先，没列到的按名字排在后面
     $ord = @()
     if ($orderMap.ContainsKey($dir.Name)) { $ord = @($orderMap[$dir.Name]) }
-    if ($ord.Count -gt 0) {
-        $files = @($files | Sort-Object @{ Expression = { $i = [Array]::IndexOf($ord, $_.Name); if ($i -lt 0) { 9999 } else { $i } } }, Name)
-    }
-    if ($files.Count -eq 0 -and $cfg.hideEmpty) { continue }
+    $files = Sort-GroupFiles $files $ord
     if ($files.Count -eq 0) { continue }
+    [void]$sections.Add([pscustomobject]@{
+        Name = $dir.Name; Color = (Get-GroupColor $dir.Name); Files = $files
+    })
+}
 
-    $gname = $dir.Name
-    $color = if ($colorMap.ContainsKey($gname)) { $colorMap[$gname] } else { $theme.accent }
+# 直接丢在根目录、没进任何文件夹的工具同样要看得见，否则「放进去了却不显示」最费解
+$looseFiles = @()
+if ($fileMap.ContainsKey($root)) { $looseFiles = @($fileMap[$root] | Sort-Object Name) }
+if ($looseFiles.Count -gt 0) {
+    $looseName = if ($cfg.ungrouped) { [string]$cfg.ungrouped } else { '未分组' }
+    $ord = @()
+    if ($orderMap.ContainsKey($looseName)) { $ord = @($orderMap[$looseName]) }
+    $looseFiles = Sort-GroupFiles $looseFiles $ord
+    [void]$sections.Add([pscustomobject]@{
+        Name = $looseName; Color = (Get-GroupColor $looseName); Files = $looseFiles
+    })
+}
+
+foreach ($sec in $sections) {
+    $files = @($sec.Files)
+    $gname = $sec.Name
+    $color = $sec.Color
 
     $gsp = New-Object System.Windows.Controls.StackPanel
     $gsp.Margin = '0,4,0,10'
@@ -777,7 +818,7 @@ foreach ($dir in $groupDirs) {
         $tile.ContextMenu = $ctx
         $tile.Add_MouseEnter({ param($s, $e) $s.Background = $bgCardHover; if ($script:focusTile -ne $s) { $s.BorderBrush = $bdCardHover } })
         $tile.Add_MouseLeave({ param($s, $e) $s.Background = $bgCard; if ($script:focusTile -ne $s) { $s.BorderBrush = $bdCard; $s.BorderThickness = '1' } })
-        $tile.Add_MouseLeftButtonUp({ param($s, $e) try { Start-Process -FilePath $s.Tag } catch { } })
+        $tile.Add_MouseLeftButtonUp({ param($s, $e) try { Start-Process -FilePath $s.Tag } catch { }; if ($cfg.closeOnLaunch) { $win.Close() } })
 
         $wrap.Children.Add($tile) | Out-Null
         $entry = [pscustomobject]@{ Tile = $tile; Name = "$rawName $name" }
@@ -1469,6 +1510,12 @@ $script:SaveAll = {
         $c | Add-Member -NotePropertyName names -NotePropertyValue ([pscustomobject]$nm) -Force
         $c | Add-Member -NotePropertyName order -NotePropertyValue ([pscustomobject]$od) -Force
 
+        # 顺手记住当前窗口位置，保存重启后还在原地
+        if ($c.window) {
+            $c.window | Add-Member -NotePropertyName left -NotePropertyValue ([Math]::Round($win.Left, 1)) -Force
+            $c.window | Add-Member -NotePropertyName top  -NotePropertyValue ([Math]::Round($win.Top, 1))  -Force
+        }
+
         [IO.File]::WriteAllText($cfgPath, ($c | ConvertTo-Json -Depth 10), (New-Object Text.UTF8Encoding $false))
     } catch {
         Show-Msg ("写配置失败：`n" + $_.Exception.Message) 'Error'
@@ -1480,11 +1527,19 @@ $script:SaveAll = {
     }
 
     # 5) 重新拉起自己，让新配置立即生效
+    # 走 launch.vbs（wscript 启动）而不是 hidden powershell：后者拉起来的窗口
+    # Win32 层面可见、却常常压在别的窗口下面，用户会以为面板没了。
+    $script:restarting = $true
     try {
-        Start-Process -FilePath 'powershell.exe' -ArgumentList @(
-            '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden',
-            '-File', (Join-Path $here 'panel.ps1')
-        ) | Out-Null
+        $vbs = Join-Path $here 'launch.vbs'
+        if (Test-Path -LiteralPath $vbs) {
+            Start-Process -FilePath 'wscript.exe' -ArgumentList ('"' + $vbs + '"') | Out-Null
+        } else {
+            Start-Process -FilePath 'powershell.exe' -ArgumentList @(
+                '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden',
+                '-File', (Join-Path $here 'panel.ps1')
+            ) | Out-Null
+        }
     } catch { }
     $win.Close()
 }
@@ -1542,12 +1597,17 @@ function Set-TileFocus([int]$idx) {
 
 $search.Add_TextChanged({
     $q = $search.Text.Trim()
+    # 空格分隔多个词＝同时满足（AND）。用 IndexOf 而不是 -like，避免工具名里的 [ ] * 被当成通配符
+    $tokens = @($q -split '\s+' | Where-Object { $_.Length -gt 0 })
     $hint.Visibility = if ($q.Length -eq 0) { 'Visible' } else { 'Collapsed' }
     $any = $false
     foreach ($g in $script:groups) {
         $n = 0
         foreach ($it in $g.Tiles) {
-            $vis = ($q.Length -eq 0) -or ($it.Name -like "*$q*")
+            $vis = $true
+            foreach ($tk in $tokens) {
+                if ($it.Name.IndexOf($tk, [StringComparison]::OrdinalIgnoreCase) -lt 0) { $vis = $false; break }
+            }
             $it.Tile.Visibility = if ($vis) { 'Visible' } else { 'Collapsed' }
             if ($vis) { $n++ }
         }
@@ -1578,6 +1638,10 @@ $win.Add_PreviewKeyDown({
                 $e.Handled = $true
             }
         }
+        'Home'  { if (-not $editText) { Set-TileFocus 0; $e.Handled = $true } }
+        'End'   { if (-not $editText) { Set-TileFocus 9999; $e.Handled = $true } }
+        'PageUp'    { Set-TileFocus ($script:focusIdx - ([Math]::Max(1, $script:cols) * 3)); $e.Handled = $true }
+        'PageDown'  { Set-TileFocus ($script:focusIdx + ([Math]::Max(1, $script:cols) * 3)); $e.Handled = $true }
         'Escape' {
             # 自定义页里 Esc 只退出编辑，不关窗口
             if ($script:editing) { Exit-Edit }
@@ -1609,6 +1673,20 @@ $win.Add_PreviewKeyDown({
             }
             $e.Handled = $true
         }
+        default {
+            # Ctrl+1..9 直接启动第 N 个可见磁贴，常用工具不必再找
+            if (-not $script:editing -and ([System.Windows.Input.Keyboard]::Modifiers -band [System.Windows.Input.ModifierKeys]::Control)) {
+                if ($e.Key -match '^(D|NumPad)([1-9])$') {
+                    $idx = [int]$Matches[2] - 1
+                    $vt = Get-VisibleTiles
+                    if ($idx -lt $vt.Count) {
+                        try { Start-Process -FilePath $vt[$idx].Tile.Tag } catch { }
+                        if ($cfg.closeOnLaunch) { $win.Close() }
+                    }
+                    $e.Handled = $true
+                }
+            }
+        }
     }
 })
 
@@ -1617,8 +1695,42 @@ $win.Add_PreviewKeyDown({
 $wa = [System.Windows.SystemParameters]::WorkArea
 $win.Height = [Math]::Min($win.Height, $wa.Height * $winCfg.maxScreenRatio)
 $win.Width  = [Math]::Min($win.Width,  $wa.Width  * $winCfg.maxScreenRatio)
-$win.Left = $wa.Left + ($wa.Width  - $win.Width)  / 2
-$win.Top  = $wa.Top  + ($wa.Height - $win.Height) / 2
+
+# 记住上次拖到的位置；但换过分辨率或显示器后旧坐标可能已经在屏幕外，那种情况回中
+$savedLeft = $winCfg.left
+$savedTop  = $winCfg.top
+$posOk = $false
+if ($null -ne $savedLeft -and $null -ne $savedTop) {
+    $l = [double]$savedLeft; $t = [double]$savedTop
+    if ($l -gt $wa.Left - 40 -and $t -gt $wa.Top - 40 -and
+        $l -lt ($wa.Left + $wa.Width - 120) -and $t -lt ($wa.Top + $wa.Height - 80)) { $posOk = $true }
+}
+if ($posOk) {
+    $win.Left = [double]$savedLeft
+    $win.Top  = [double]$savedTop
+} else {
+    $win.Left = $wa.Left + ($wa.Width  - $win.Width)  / 2
+    $win.Top  = $wa.Top  + ($wa.Height - $win.Height) / 2
+}
+
+# 关窗时把最终位置写回配置，下次原地打开
+$win.Add_Closed({
+    try {
+        if ($script:restarting) { return }
+        $c = [IO.File]::ReadAllText($cfgPath, [Text.Encoding]::UTF8) | ConvertFrom-Json
+        if (-not $c.window) { return }
+        $c.window | Add-Member -NotePropertyName left -NotePropertyValue ([Math]::Round($win.Left, 1)) -Force
+        $c.window | Add-Member -NotePropertyName top  -NotePropertyValue ([Math]::Round($win.Top, 1))  -Force
+        [IO.File]::WriteAllText($cfgPath, ($c | ConvertTo-Json -Depth 10), (New-Object Text.UTF8Encoding $false))
+    } catch {
+        # 关窗写位置失败不该影响退出，但要留个痕，方便排查
+        try {
+            $d = Join-Path $env:TEMP 'tools-panel'
+            if (-not (Test-Path $d)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
+            [IO.File]::WriteAllText((Join-Path $d 'close-error.txt'), $_.Exception.ToString(), (New-Object Text.UTF8Encoding $false))
+        } catch { }
+    }
+})
 
 $win.Add_ContentRendered({
     $search.Focus() | Out-Null

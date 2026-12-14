@@ -1,0 +1,409 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>工具面板 · 一个不用安装的磁贴启动器</title>
+<meta name="description" content="纯 PowerShell + WPF 写的 Windows 磁贴启动器：扫描文件夹即分组，键盘直接开工具，面板里就能改分组、改名、换主题。零依赖，关掉即释放。">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23131317'/%3E%3Crect x='7' y='7' width='7' height='7' rx='2' fill='%234C8DFF'/%3E%3Crect x='18' y='7' width='7' height='7' rx='2' fill='%238C6BFF'/%3E%3Crect x='7' y='18' width='7' height='7' rx='2' fill='%232FD4A0'/%3E%3Crect x='18' y='18' width='7' height='7' rx='2' fill='%23FF8A3D'/%3E%3C/svg%3E">
+<style>
+  :root{
+    --bg:#0e0e12;
+    --panel:#131317;
+    --card:#1a1a21;
+    --card-2:#1f1f28;
+    --border:#26262f;
+    --border-2:#33333f;
+    --text:#e8e8f0;
+    --muted:#8b8b9a;
+    --faint:#5a5a68;
+    --accent:#4c8dff;
+    --accent-soft:rgba(76,141,255,.12);
+    --g1:#8c6bff; --g2:#ff8a3d; --g3:#2fd4a0; --g4:#ff5c8a;
+    --mono:"Cascadia Mono",Consolas,"SFMono-Regular",Menlo,monospace;
+  }
+  *{box-sizing:border-box}
+  html{scroll-behavior:smooth}
+  body{
+    margin:0;background:var(--bg);color:var(--text);
+    font:15px/1.75 "Microsoft YaHei UI","Microsoft YaHei",-apple-system,"Segoe UI",sans-serif;
+    -webkit-font-smoothing:antialiased;
+  }
+  a{color:var(--accent);text-decoration:none}
+  a:hover{text-decoration:underline}
+  .wrap{width:min(1080px,calc(100% - 40px));margin:0 auto}
+  .mono{font-family:var(--mono)}
+
+  /* ---------- 顶栏 ---------- */
+  header{
+    position:sticky;top:0;z-index:20;
+    backdrop-filter:blur(14px);
+    background:rgba(14,14,18,.72);
+    border-bottom:1px solid var(--border);
+  }
+  .nav{display:flex;align-items:center;gap:18px;height:58px}
+  .brand{display:flex;align-items:center;gap:10px;font-weight:600;letter-spacing:.2px}
+  .brand i{
+    width:9px;height:20px;border-radius:3px;background:var(--accent);display:block;
+  }
+  .nav .links{display:flex;gap:20px;margin-left:auto;font-size:13.5px}
+  .nav .links a{color:var(--muted)}
+  .nav .links a:hover{color:var(--text);text-decoration:none}
+  .nav .ghost{
+    border:1px solid var(--border-2);border-radius:8px;padding:6px 13px;color:var(--text)!important;
+    font-size:13px;transition:.18s;
+  }
+  .nav .ghost:hover{border-color:var(--accent);background:var(--accent-soft);text-decoration:none}
+
+  /* ---------- 首屏 ---------- */
+  .hero{position:relative;padding:78px 0 34px;overflow:hidden}
+  .hero::before{
+    content:"";position:absolute;inset:-30% -20% auto;height:520px;
+    background:radial-gradient(600px 300px at 22% 30%,rgba(76,141,255,.20),transparent 70%),
+               radial-gradient(520px 260px at 78% 10%,rgba(47,212,160,.12),transparent 70%);
+    pointer-events:none;
+  }
+  .eyebrow{
+    position:relative;display:inline-flex;align-items:center;gap:8px;
+    font-size:12.5px;color:var(--muted);border:1px solid var(--border);
+    background:var(--panel);border-radius:999px;padding:4px 12px;
+  }
+  .eyebrow b{color:var(--accent);font-weight:600}
+  h1{position:relative;margin:20px 0 0;font-size:44px;line-height:1.25;letter-spacing:-.5px}
+  h1 span{color:var(--muted);font-weight:400}
+  .lede{position:relative;margin:16px 0 0;max-width:660px;color:var(--muted);font-size:16px}
+  .cta{position:relative;display:flex;gap:12px;flex-wrap:wrap;margin-top:28px}
+  .btn{
+    display:inline-flex;align-items:center;gap:8px;border-radius:10px;
+    padding:11px 20px;font-size:14px;font-weight:600;transition:.18s;border:1px solid transparent;
+  }
+  .btn.primary{background:var(--accent);color:#0b1220}
+  .btn.primary:hover{filter:brightness(1.08);text-decoration:none;transform:translateY(-1px)}
+  .btn.line{border-color:var(--border-2);color:var(--text)}
+  .btn.line:hover{border-color:var(--accent);text-decoration:none}
+  .meta{position:relative;display:flex;gap:8px;flex-wrap:wrap;margin-top:22px;font-size:12px;color:var(--faint)}
+  .meta span{border:1px solid var(--border);border-radius:6px;padding:2px 9px}
+
+  /* ---------- 截图 ---------- */
+  .shot{
+    margin:38px 0 0;border:1px solid var(--border);border-radius:16px;overflow:hidden;
+    background:var(--panel);box-shadow:0 30px 70px -30px rgba(0,0,0,.9),0 0 0 1px rgba(255,255,255,.02) inset;
+  }
+  .shot img{display:block;width:100%;height:auto}
+  .shot figcaption{
+    display:flex;align-items:center;gap:10px;padding:10px 16px;border-top:1px solid var(--border);
+    font-size:12px;color:var(--faint);background:var(--card)
+  }
+  .dot{width:9px;height:9px;border-radius:50%;background:#3a3a46;display:inline-block}
+  .dot.r{background:#ff5f57}.dot.y{background:#febc2e}.dot.g{background:#28c840}
+
+  /* ---------- 通用分节 ---------- */
+  section{padding:74px 0 0}
+  .kicker{font-size:12.5px;letter-spacing:2px;color:var(--accent);text-transform:uppercase}
+  h2{font-size:28px;margin:10px 0 0;letter-spacing:-.2px}
+  .sub{color:var(--muted);margin:10px 0 0;max-width:680px}
+
+  /* ---------- 特性 ---------- */
+  .grid{display:grid;grid-template-columns:repeat(3,1fr);gap:14px;margin-top:30px}
+  .card{
+    background:var(--card);border:1px solid var(--border);border-radius:14px;padding:20px 20px 18px;
+    transition:.18s;
+  }
+  .card:hover{border-color:var(--border-2);transform:translateY(-2px)}
+  .card h3{margin:14px 0 6px;font-size:15.5px}
+  .card p{margin:0;font-size:13.5px;color:var(--muted);line-height:1.7}
+  .ico{
+    width:32px;height:32px;border-radius:9px;display:grid;place-items:center;
+    background:var(--card-2);border:1px solid var(--border);
+  }
+  .ico svg{width:17px;height:17px;stroke-width:1.9;fill:none;stroke-linecap:round;stroke-linejoin:round}
+  .ico.a svg{stroke:var(--accent)} .ico.b svg{stroke:var(--g1)}
+  .ico.c svg{stroke:var(--g3)} .ico.d svg{stroke:var(--g2)}
+  .ico.e svg{stroke:var(--g4)} .ico.f svg{stroke:#e0b44f}
+
+  /* ---------- 文件夹树 ---------- */
+  .split{display:grid;grid-template-columns:1.05fr 1fr;gap:26px;align-items:start;margin-top:28px}
+  .tree{
+    background:var(--panel);border:1px solid var(--border);border-radius:14px;padding:18px 20px;
+    font-family:var(--mono);font-size:12.5px;line-height:2;color:var(--muted);
+    white-space:pre;overflow-x:auto;
+  }
+  .tree b{color:var(--text);font-weight:500}
+  .tree .c1{color:var(--accent)} .tree .c2{color:var(--g1)} .tree .c3{color:var(--g2)}
+  .tree .c4{color:var(--g3)} .tree .c5{color:var(--g4)} .tree .dim{color:var(--faint)}
+  .bullets{margin:4px 0 0;padding:0;list-style:none}
+  .bullets li{position:relative;padding:9px 0 9px 22px;color:var(--muted);font-size:14px;border-bottom:1px dashed var(--border)}
+  .bullets li:last-child{border-bottom:0}
+  .bullets li::before{
+    content:"";position:absolute;left:2px;top:19px;width:6px;height:6px;border-radius:2px;background:var(--accent);
+  }
+  .bullets b{color:var(--text);font-weight:600}
+
+  /* ---------- 表格 ---------- */
+  table{width:100%;border-collapse:collapse;margin-top:26px;font-size:13.5px}
+  th,td{text-align:left;padding:11px 14px;border-bottom:1px solid var(--border)}
+  th{color:var(--faint);font-weight:500;font-size:12px;letter-spacing:.6px;text-transform:uppercase}
+  td:first-child{width:210px;color:var(--text)}
+  kbd{
+    font-family:var(--mono);font-size:12px;background:var(--card-2);border:1px solid var(--border-2);
+    border-bottom-width:2px;border-radius:6px;padding:2px 7px;color:var(--text);white-space:nowrap;
+  }
+  td{color:var(--muted)}
+
+  /* ---------- 步骤 ---------- */
+  .steps{display:grid;grid-template-columns:repeat(3,1fr);gap:14px;margin-top:28px;counter-reset:s}
+  .step{background:var(--card);border:1px solid var(--border);border-radius:14px;padding:20px}
+  .step::before{
+    counter-increment:s;content:counter(s);display:grid;place-items:center;
+    width:26px;height:26px;border-radius:8px;background:var(--accent-soft);color:var(--accent);
+    font-family:var(--mono);font-size:13px;font-weight:600;margin-bottom:12px;
+  }
+  .step h3{margin:0 0 6px;font-size:15px}
+  .step p{margin:0;color:var(--muted);font-size:13.5px}
+  code{
+    font-family:var(--mono);font-size:12.5px;background:var(--card-2);border:1px solid var(--border);
+    border-radius:5px;padding:1px 6px;color:var(--text);
+  }
+
+  /* ---------- FAQ ---------- */
+  details{border-bottom:1px solid var(--border);padding:14px 0}
+  details summary{cursor:pointer;color:var(--text);font-weight:500;list-style:none;position:relative;padding-right:26px}
+  details summary::-webkit-details-marker{display:none}
+  details summary::after{content:"+";position:absolute;right:4px;top:-2px;color:var(--faint);font-size:18px}
+  details[open] summary::after{content:"–"}
+  details p{color:var(--muted);font-size:13.5px;margin:10px 0 0}
+
+  footer{margin-top:86px;border-top:1px solid var(--border);padding:30px 0 46px;color:var(--faint);font-size:13px}
+  footer .row{display:flex;flex-wrap:wrap;gap:14px;align-items:center;justify-content:space-between}
+  footer a{color:var(--muted)}
+
+  @media (max-width:900px){
+    .grid,.steps{grid-template-columns:1fr 1fr}
+    .split{grid-template-columns:1fr}
+    h1{font-size:34px}
+    .nav .links a:not(.ghost){display:none}
+  }
+  @media (max-width:600px){
+    .grid,.steps{grid-template-columns:1fr}
+    .hero{padding-top:52px}
+    td:first-child{width:140px}
+  }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="wrap nav">
+    <div class="brand"><i></i>工具面板</div>
+    <nav class="links">
+      <a href="#feature">能力</a>
+      <a href="#auto">自动识别</a>
+      <a href="#start">上手</a>
+      <a href="#keys">快捷键</a>
+      <a href="#faq">疑问</a>
+      <a class="ghost" href="https://github.com/MedianiGray/tools-panel" target="_blank" rel="noopener">GitHub ↗</a>
+    </nav>
+  </div>
+</header>
+
+<main class="wrap">
+
+  <section class="hero" style="padding-top:78px">
+    <span class="eyebrow"><b>v1.1.0</b> · PowerShell 5.1 + WPF · 不装任何东西</span>
+    <h1>桌面上的工具，<br><span>一个面板就够。</span></h1>
+    <p class="lede">
+      把快捷方式丢进文件夹，面板自动认组分色；敲几个字或按方向键就开工具。
+      分组、改名、排序、配色、磁贴大小，全在面板里改，不用碰配置文件。
+    </p>
+    <div class="cta">
+      <a class="btn primary" href="https://github.com/MedianiGray/tools-panel/archive/refs/heads/main.zip">下载 ZIP</a>
+      <a class="btn line" href="https://github.com/MedianiGray/tools-panel" target="_blank" rel="noopener">看源码</a>
+    </div>
+    <div class="meta">
+      <span>零安装 · 零常驻依赖</span>
+      <span>Win10 / Win11</span>
+      <span>支持 125% / 150% 缩放</span>
+      <span>MIT 协议</span>
+    </div>
+
+    <figure class="shot">
+      <img src="img/panel.png" alt="工具面板主界面：5 个分组、37 个工具磁贴" loading="lazy">
+      <figcaption><span class="dot r"></span><span class="dot y"></span><span class="dot g"></span> 主视图：分组按文件夹自动生成，右侧计数，底栏版本号</figcaption>
+    </figure>
+  </section>
+
+  <section id="feature">
+    <div class="kicker">Capabilities</div>
+    <h2>它替你省的，是每天那几十次找图标</h2>
+    <p class="sub">不追求功能多，只把「找工具、开工具、理工具」这三件事做到顺手。</p>
+
+    <div class="grid">
+      <div class="card">
+        <div class="ico a"><svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg></div>
+        <h3>文件夹即分组</h3>
+        <p>工具根目录下每个子文件夹自动成一个分组，颜色按调色板轮着发。新建文件夹不用改任何配置。</p>
+      </div>
+      <div class="card">
+        <div class="ico b"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h10M4 18h7"/><path d="M17 15l3 3-3 3"/></svg></div>
+        <h3>键盘直接开</h3>
+        <p>输入即筛选，空格分隔多个关键词；方向键选，回车开，<kbd>Ctrl</kbd>+数字直接命中第 N 个。</p>
+      </div>
+      <div class="card">
+        <div class="ico c"><svg viewBox="0 0 24 24"><path d="M12 3v3M12 18v3M3 12h3M18 12h3"/><circle cx="12" cy="12" r="3.4"/></svg></div>
+        <h3>面板里就能改</h3>
+        <p>增删分组、加工具、改名、上移下移、移除，全部在面板内完成，保存一次即落盘并重启生效。</p>
+      </div>
+      <div class="card">
+        <div class="ico d"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="14" rx="2"/><path d="M3 9h18M8 14h8"/></svg></div>
+        <h3>四套主题 · 三档尺寸</h3>
+        <p>深色、浅色、墨绿、米白；小、中、大三档磁贴。截图里的每个颜色都是配置项。</p>
+      </div>
+      <div class="card">
+        <div class="ico e"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6"/><path d="M20 20l-4.6-4.6"/></svg></div>
+        <h3>输入即筛</h3>
+        <p>空组自动收起、无结果显示提示；工具名里的 <code>[ ] *</code> 不会被当成通配符。</p>
+      </div>
+      <div class="card">
+        <div class="ico f"><svg viewBox="0 0 24 24"><path d="M4 7h9M4 12h13M4 17h7"/><path d="M17 4l3 3-3 3"/></svg></div>
+        <h3>右键不将就</h3>
+        <p>打开所在文件夹、以管理员身份运行、复制完整路径；删除走回收站，随时能捞回来。</p>
+      </div>
+    </div>
+  </section>
+
+  <section id="auto">
+    <div class="kicker">Auto-detect</div>
+    <h2>你怎么放，它就怎么认</h2>
+    <p class="sub">结构只有一层，规则一眼看完：文件夹是分组，里面的快捷方式是磁贴。没进文件夹的也不会丢。</p>
+
+    <div class="split">
+      <div class="tree"><b>桌面\工具\</b>
+├─ <span class="c1">系统维护\</span>      <span class="dim">13 个工具</span>
+│   ├─ 360Safe - 快捷方式.lnk
+│   ├─ DiskGenius.lnk
+│   └─ …
+├─ <span class="c2">开发与终端\</span>    <span class="dim">5 个</span>
+├─ <span class="c3">媒体与文档\</span>    <span class="dim">9 个</span>
+├─ <span class="c4">网络与传输\</span>    <span class="dim">5 个</span>
+├─ <span class="c5">AI与本地服务\</span>   <span class="dim">5 个</span>
+├─ <span class="c1">随便新建的组\</span>  <span class="dim">自动出现</span>
+└─ <span class="c4">某个工具.lnk</span>   <span class="dim">归到「未分组」</span></div>
+
+      <ul class="bullets">
+        <li><b>子文件夹 = 分组</b>，名字就是组标题，无需登记。</li>
+        <li><b>根目录散落的工具</b>归到「未分组」组，不会因为没归类就消失。</li>
+        <li><b>配置只决定顺序和颜色</b>：写进 <code>groups</code> 的组排在前面，其余按文件夹名排。</li>
+        <li><b>新建的分组自动配色</b>，八色轮转，避免一片同色分不清。</li>
+        <li><b>空文件夹不显示</b>，<code>hideEmpty</code> 控制；只扫一层，深层子目录不展开。</li>
+      </ul>
+    </div>
+  </section>
+
+  <section id="custom">
+    <div class="kicker">Customizer</div>
+    <h2>不用编辑 JSON，也能改到顺手</h2>
+    <p class="sub">点标题栏的齿轮进入自定义页。左边分组、右边工具，底下换主题和磁贴大小。</p>
+
+    <figure class="shot" style="margin-top:26px">
+      <img src="img/edit.png" alt="自定义页：左侧分组列表带色条，右侧工具列表，底部主题与尺寸" loading="lazy">
+      <figcaption><span class="dot r"></span><span class="dot y"></span><span class="dot g"></span> 自定义页：改完点「保存并应用」或按 <kbd>Ctrl</kbd>+<kbd>S</kbd></figcaption>
+    </figure>
+
+    <table>
+      <tr><th>要改的东西</th><th>操作位置</th></tr>
+      <tr><td>新建 / 删除分组</td><td>左栏底部「新建」「删除」，删除时整个文件夹进回收站</td></tr>
+      <tr><td>分组颜色</td><td>右键左栏分组名，八色板选一个，当前色带描边</td></tr>
+      <tr><td>添加工具</td><td>「添加工具」选 <code>.lnk .url .exe .ps1</code>，自动复制进该组目录</td></tr>
+      <tr><td>改显示名</td><td>选中工具 →「重命名」，只改面板显示，文件名不动</td></tr>
+      <tr><td>调整顺序</td><td>「上移」「下移」，顺序写进 <code>order</code></td></tr>
+      <tr><td>移除工具</td><td>「移除」→ 进回收站，保存后才真正执行</td></tr>
+      <tr><td>主题 / 磁贴</td><td>底栏四块主题色、三档尺寸，点一下即时预览</td></tr>
+      <tr><td>放弃改动</td><td>「取消」或按 <kbd>Esc</kbd>，磁盘不动</td></tr>
+    </table>
+  </section>
+
+  <section id="start">
+    <div class="kicker">Get started</div>
+    <h2>三步，五分钟</h2>
+
+    <div class="steps">
+      <div class="step">
+        <h3>拿下来</h3>
+        <p>下载 ZIP 解压到任意目录（例如 <code>D:\Tools\panel</code>），或者直接 <code>git clone</code>。</p>
+      </div>
+      <div class="step">
+        <h3>跑起来</h3>
+        <p>双击 <code>launch.vbs</code>，不弹黑框。<code>panel.ps1</code> 首次运行会在同目录生成 <code>config.json</code>。</p>
+      </div>
+      <div class="step">
+        <h3>放工具</h3>
+        <p>把快捷方式拖进 <code>%USERPROFILE%\Desktop\Tools</code> 的子文件夹，或在面板里「添加工具」。</p>
+      </div>
+    </div>
+
+    <p class="sub" style="margin-top:22px">
+      想随时调出来：给 <code>launch.vbs</code> 建个桌面快捷方式（图标可以用 <code>shell32.dll,13</code>），
+      再把 <code>toolsRoot</code> 改成你实际的工具目录即可。
+    </p>
+  </section>
+
+  <section id="keys">
+    <div class="kicker">Shortcuts</div>
+    <h2>手上不用离开键盘</h2>
+
+    <table>
+      <tr><th>按键</th><th>作用</th></tr>
+      <tr><td><kbd>直接输入</kbd></td><td>筛选工具，空格分隔多个词＝同时满足</td></tr>
+      <tr><td><kbd>↑</kbd> <kbd>↓</kbd> <kbd>←</kbd> <kbd>→</kbd></td><td>在磁贴之间移动，方向按实际列数算</td></tr>
+      <tr><td><kbd>Home</kbd> / <kbd>End</kbd></td><td>跳到第一个 / 最后一个</td></tr>
+      <tr><td><kbd>PageUp</kbd> / <kbd>PageDown</kbd></td><td>翻页</td></tr>
+      <tr><td><kbd>Enter</kbd></td><td>启动当前高亮项；搜索时启动第一个匹配</td></tr>
+      <tr><td><kbd>Ctrl</kbd>+<kbd>1…9</kbd></td><td>直接启动第 N 个可见磁贴</td></tr>
+      <tr><td><kbd>Ctrl</kbd>+<kbd>S</kbd></td><td>自定义页里保存并应用</td></tr>
+      <tr><td><kbd>Esc</kbd></td><td>先退自定义页 → 再清搜索词 → 最后关窗</td></tr>
+    </table>
+  </section>
+
+  <section id="faq">
+    <div class="kicker">FAQ</div>
+    <h2>几个常被问到的地方</h2>
+
+    <details open>
+      <summary>为什么是 PowerShell + WPF，而不是打包成 exe？</summary>
+      <p>不装运行时、不签名、不落服务，一个脚本文件就是全部；关掉窗口进程即退出，不占内存。代价是首次启动要把 WPF 拉起来，约 1 秒上下。</p>
+    </details>
+    <details>
+      <summary>保存之后为什么窗口闪一下？</summary>
+      <p>保存会写配置并重启自己，让新分组、新主题立即生效。旧进程和新进程会有几百毫秒重叠，属已知行为。</p>
+    </details>
+    <details>
+      <summary>换了快捷方式图标，面板还显示旧图标？</summary>
+      <p>图标按「路径 + 修改时间」缓存。改完图标跑一次 <code>powershell -File panel.ps1 -ClearCache</code> 即可。</p>
+    </details>
+    <details>
+      <summary>改坏了配置怎么回滚？</summary>
+      <p>每次保存前都会留一份 <code>config.json.bak</code>，覆盖回去就行。面板本身没有撤销栈，这是有意的取舍。</p>
+    </details>
+    <details>
+      <summary>能放深层子目录吗？</summary>
+      <p>只认一层：根目录的子文件夹是分组，再往下的不展开。要更细的分类就多建几个平级文件夹。</p>
+    </details>
+  </section>
+
+  <footer>
+    <div class="row">
+      <div>
+        <div style="color:var(--text);font-weight:600;margin-bottom:4px">工具面板 v1.1.0</div>
+        MIT © 2026 MedianiGray · 用 PowerShell 和 WPF 写的，没别的
+      </div>
+      <div style="display:flex;gap:18px">
+        <a href="https://github.com/MedianiGray/tools-panel" target="_blank" rel="noopener">仓库</a>
+        <a href="https://github.com/MedianiGray/tools-panel/issues" target="_blank" rel="noopener">问题反馈</a>
+        <a href="https://github.com/MedianiGray/tools-panel/blob/main/README.md" target="_blank" rel="noopener">README</a>
+      </div>
+    </div>
+  </footer>
+
+</main>
+</body>
+</html>

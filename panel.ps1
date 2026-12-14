@@ -436,6 +436,13 @@ $win.Width  = [Math]::Min($win.Width,  $wa.Width  * $winCfg.maxScreenRatio)
 $win.Left = $wa.Left + ($wa.Width  - $win.Width)  / 2
 $win.Top  = $wa.Top  + ($wa.Height - $win.Height) / 2
 
-$win.Add_ContentRendered({ $search.Focus() | Out-Null })
+$win.Add_ContentRendered({
+    $search.Focus() | Out-Null
+    $win.Activate() | Out-Null
+    # 从快捷方式 / wscript 等后台方式启动时，Windows 的前台锁定会挡住 Activate()，
+    # 窗口会开在其它窗口下面，看起来像"点了没反应"。用 Topmost 闪一下把窗口提到最前再解除。
+    $win.Topmost = $true
+    $win.Topmost = $false
+})
 Write-Trace 'showing'
 [void]$win.ShowDialog()

@@ -5,6 +5,7 @@
   "footer": "输入筛选 · 单击启动 · Esc 关闭",
   "extensions": [ ".lnk", ".url", ".ps1", ".exe" ],
   "hideEmpty": true,
+  "iconCache": false,
   "window": {
     "width": 880,
     "height": 646,

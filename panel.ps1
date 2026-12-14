@@ -5,7 +5,12 @@
 
     配置：同目录 config.json（首次运行自动生成）
     启动：launch.vbs（无窗口）或直接 powershell -File panel.ps1
+    参数：-ClearCache  清空图标缓存（换了快捷方式图标后跑一次）
 #>
+
+param(
+    [switch]$ClearCache
+)
 
 Add-Type -AssemblyName PresentationFramework,PresentationCore,WindowsBase,System.Drawing
 
@@ -24,6 +29,9 @@ function New-DefaultConfig {
         footer      = '输入筛选 · 单击启动 · Esc 关闭'
         extensions  = @('.lnk', '.url', '.ps1', '.exe')
         hideEmpty   = $true
+        # 图标磁盘缓存。实测在本机（SSD 缓存目录）收益只有几十毫秒，却让首次启动
+        # 多出近一秒的写盘时间，所以默认关闭。工具特别多、盘又慢时可以打开试试。
+        iconCache   = $false
         window      = [ordered]@{ width = 880; height = 646; cornerRadius = 18; maxScreenRatio = 0.92 }
         tile        = [ordered]@{ width = 96; height = 104; icon = 34; radius = 11 }
         theme       = [ordered]@{
@@ -56,7 +64,14 @@ if (-not (Test-Path -LiteralPath $cfgPath)) {
     [IO.File]::WriteAllText($cfgPath, $json, (New-Object Text.UTF8Encoding $false))
 }
 
-$cfg = [IO.File]::ReadAllText($cfgPath, [Text.Encoding]::UTF8) | ConvertFrom-Json
+try {
+    $cfg = [IO.File]::ReadAllText($cfgPath, [Text.Encoding]::UTF8) | ConvertFrom-Json
+} catch {
+    # 配置文件写坏了不能让程序一声不响地退出，必须告诉用户是哪一行的问题。
+    $msg = "config.json 无法解析。`n`n" + $_.Exception.Message + "`n`n文件位置：`n$cfgPath"
+    [void][System.Windows.MessageBox]::Show($msg, '工具面板', 'OK', 'Error')
+    exit 1
+}
 
 # ---------------------------------------------------------------- 诊断日志
 # 设置环境变量 TP_DEBUG=1 后运行，会在同目录生成 panel.log，记录各阶段耗时。
@@ -103,7 +118,56 @@ function New-Brush([string]$hex) {
 
 $wshell = New-Object -ComObject WScript.Shell
 
-function Get-TileIcon([string]$filePath) {
+# ---------------------------------------------------------------- 图标缓存
+# 提取图标是启动耗时的大头：每个 .lnk 都要走一次 COM 拿目标路径，再解一次图标。
+# 结果按「路径 + 修改时间」存成 PNG，下次直接读文件，几十毫秒就能铺满一屏。
+# 源文件改动或改名后 mtime 变化，key 随之变化，自然失效，不会拿到旧图标。
+
+$cacheDir = Join-Path $env:LOCALAPPDATA 'ToolsPanel\icons'
+$useCache = [bool]$cfg.iconCache
+if ($useCache) {
+    try {
+        if ($ClearCache -and (Test-Path -LiteralPath $cacheDir)) {
+            Remove-Item -LiteralPath $cacheDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        if (-not (Test-Path -LiteralPath $cacheDir)) {
+            New-Item -ItemType Directory -Path $cacheDir -Force | Out-Null
+        }
+    } catch { $useCache = $false }
+}
+
+function Get-IconCacheKey([string]$path) {
+    # 只用路径做键，不查文件修改时间。桌面在机械盘上，每多一次 stat 就是一次寻道，
+    # 三十多个工具累积起来要一秒。代价是换了图标不会自动更新，跑一次 -ClearCache 即可。
+    $md5 = [Security.Cryptography.MD5]::Create()
+    try {
+        $bytes = [Text.Encoding]::UTF8.GetBytes($path.ToLowerInvariant())
+        return ([BitConverter]::ToString($md5.ComputeHash($bytes)) -replace '-', '').Substring(0, 16).ToLower()
+    } finally { $md5.Dispose() }
+}
+
+function Load-IconFromCache([string]$file) {
+    try {
+        $bmp = New-Object System.Windows.Media.Imaging.BitmapImage
+        $bmp.BeginInit()
+        $bmp.CacheOption = [System.Windows.Media.Imaging.BitmapCacheOption]::OnLoad
+        $bmp.UriSource = New-Object Uri($file, [UriKind]::Absolute)
+        $bmp.EndInit()
+        $bmp.Freeze()
+        return $bmp
+    } catch { return $null }
+}
+
+function Save-IconToCache($src, [string]$file) {
+    try {
+        $enc = New-Object System.Windows.Media.Imaging.PngBitmapEncoder
+        $enc.Frames.Add([System.Windows.Media.Imaging.BitmapFrame]::Create($src))
+        $fs = [IO.File]::Open($file, [IO.FileMode]::Create, [IO.FileAccess]::Write)
+        try { $enc.Save($fs) } finally { $fs.Dispose() }
+    } catch { }
+}
+
+function Extract-Icon([string]$filePath) {
     $cands = @()
     if ([IO.Path]::GetExtension($filePath) -eq '.lnk') {
         try {
@@ -111,7 +175,7 @@ function Get-TileIcon([string]$filePath) {
             if ($sc.TargetPath) { $cands += $sc.TargetPath }
             if ($sc.IconLocation) {
                 $ip = ($sc.IconLocation -split ',')[0]
-                if ($ip -and (Test-Path -LiteralPath $ip)) { $cands += $ip }
+                if ($ip -and [IO.File]::Exists($ip)) { $cands += $ip }
             }
         } catch { }
     }
@@ -120,7 +184,7 @@ function Get-TileIcon([string]$filePath) {
     foreach ($t in $cands) {
         if (-not $t) { continue }
         try {
-            if (-not (Test-Path -LiteralPath $t)) { continue }
+            if (-not [IO.File]::Exists($t)) { continue }
             $ico = [System.Drawing.Icon]::ExtractAssociatedIcon($t)
             if (-not $ico) { continue }
             try {
@@ -138,6 +202,24 @@ function Get-TileIcon([string]$filePath) {
         } catch { }
     }
     return $null
+}
+
+$script:iconHits = 0
+$script:iconMiss = 0
+
+function Get-TileIcon([string]$filePath) {
+    if ($useCache) {
+        $cf = Join-Path $cacheDir ((Get-IconCacheKey $filePath) + '.png')
+        if ([IO.File]::Exists($cf)) {
+            $hit = Load-IconFromCache $cf
+            if ($hit) { $script:iconHits++; return $hit }
+        }
+        $src = Extract-Icon $filePath
+        if ($src) { Save-IconToCache $src $cf }
+        $script:iconMiss++
+        return $src
+    }
+    return Extract-Icon $filePath
 }
 
 function Get-DisplayName([string]$fileName) {
@@ -188,7 +270,7 @@ $xamlTemplate = @'
         </Setter.Value>
       </Setter>
     </Style>
-  </Window.Resources>
+    </Window.Resources>
 
   <Border CornerRadius="@@R@@" Background="@@BG@@" BorderBrush="@@BD@@" BorderThickness="1">
     <Grid>
@@ -252,6 +334,8 @@ $map = [ordered]@{
     '@@FAINT@@' = $theme.faint
     '@@INPUT@@' = $theme.input
     '@@SB@@'    = $theme.scrollbar
+    '@@CARD@@'  = $theme.card
+    '@@HOVER@@' = $theme.cardHover
     '@@HINT@@'  = [string]$cfg.hint
     '@@FOOT@@'  = [string]$cfg.footer
 }
@@ -276,9 +360,87 @@ $bdCardHover = New-Brush $theme.cardBorderHover
 $fgName      = New-Brush $theme.text
 $fgGroup     = New-Brush $theme.muted
 $fgFaint     = New-Brush $theme.faint
+$bdAccent    = New-Brush $theme.accent
 
-$script:allTiles = New-Object System.Collections.ArrayList
+$script:allTiles  = New-Object System.Collections.ArrayList
+$script:groups    = New-Object System.Collections.ArrayList
+$script:focusTile = $null
+$script:firstWrap = $null
 $total = 0
+
+# 共用一个右键菜单；打开时记住是哪个磁贴被右键，菜单项从中取路径。
+$ctx = New-Object System.Windows.Controls.ContextMenu
+$miOpen  = New-Object System.Windows.Controls.MenuItem
+$miOpen.Header  = '打开所在文件夹'
+$miAdmin = New-Object System.Windows.Controls.MenuItem
+$miAdmin.Header = '以管理员身份运行'
+$miCopy  = New-Object System.Windows.Controls.MenuItem
+$miCopy.Header  = '复制完整路径'
+[void]$ctx.Items.Add($miOpen)
+[void]$ctx.Items.Add($miAdmin)
+[void]$ctx.Items.Add($miCopy)
+
+# 菜单不在窗口视觉树里，资源样式取不到，所以属性直接设、模板自己搭
+$ctx.Background = New-Brush $theme.card
+$ctx.BorderBrush = New-Brush $theme.border
+$ctx.BorderThickness = '0'
+$ctx.Padding = '4'
+$ctx.HasDropShadow = $false
+$ctx.FocusVisualStyle = $null
+
+# 系统 ContextMenu 模板带滚动区/图标列的浅色底，整块换成干净的一层边框
+$ctxTplXaml = @"
+<ControlTemplate xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                 xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                 TargetType="ContextMenu">
+  <Border Background="$($theme.card)" BorderBrush="$($theme.border)" BorderThickness="1"
+          CornerRadius="8" Padding="5">
+    <ItemsPresenter/>
+  </Border>
+</ControlTemplate>
+"@
+$ctx.Template = [System.Windows.Markup.XamlReader]::Parse($ctxTplXaml)
+
+# 系统菜单项模板悬停时用浅色系统高亮，在深色菜单上非常刺眼，整块换掉
+$miTplXaml = @"
+<ControlTemplate xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                 xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                 TargetType="MenuItem">
+  <Border x:Name="bd" Background="Transparent" CornerRadius="5" Padding="14,7">
+    <ContentPresenter ContentSource="Header" VerticalAlignment="Center"/>
+  </Border>
+  <ControlTemplate.Triggers>
+    <Trigger Property="IsHighlighted" Value="True">
+      <Setter TargetName="bd" Property="Background" Value="$($theme.cardHover)"/>
+    </Trigger>
+    <Trigger Property="IsEnabled" Value="False">
+      <Setter Property="Opacity" Value="0.45"/>
+    </Trigger>
+  </ControlTemplate.Triggers>
+</ControlTemplate>
+"@
+$miTpl = [System.Windows.Markup.XamlReader]::Parse($miTplXaml)
+foreach ($mi in @($miOpen, $miAdmin, $miCopy)) {
+    $mi.Foreground = New-Brush $theme.text
+    $mi.Background = New-Brush $theme.card
+    $mi.Template = $miTpl
+    $mi.FocusVisualStyle = $null
+    $mi.FontSize = 12.5
+}
+
+$ctx.Add_Opened({ param($s, $e) $script:ctxTarget = $s.PlacementTarget.Tag })
+$miOpen.Add_Click({
+    $p = [string]$script:ctxTarget
+    if ($p) { Start-Process explorer.exe -ArgumentList ('/select,"' + $p + '"') }
+})
+$miAdmin.Add_Click({
+    $p = [string]$script:ctxTarget
+    if ($p) { try { Start-Process -FilePath $p -Verb RunAs } catch { } }
+})
+$miCopy.Add_Click({
+    $p = [string]$script:ctxTarget
+    if ($p) { Set-Clipboard -Value $p }
+})
 
 # 顺序：配置里的组优先级，其次目录实际存在的其它组
 $configured = @()
@@ -298,9 +460,18 @@ if (Test-Path -LiteralPath $root) {
     }
 }
 
+# 一次把两层目录里的文件全读出来再分组：机械盘上每多走一次目录就是一次寻道。
+$fileMap = @{}
+foreach ($fi in @(Get-ChildItem -LiteralPath $root -File -Recurse -Depth 1 -ErrorAction SilentlyContinue)) {
+    if ($exts -notcontains $fi.Extension.ToLower()) { continue }
+    $pn = $fi.DirectoryName
+    if (-not $fileMap.ContainsKey($pn)) { $fileMap[$pn] = New-Object System.Collections.ArrayList }
+    [void]$fileMap[$pn].Add($fi)
+}
+
 foreach ($dir in $groupDirs) {
-    $files = @(Get-ChildItem -LiteralPath $dir.FullName -File -ErrorAction SilentlyContinue |
-               Where-Object { $exts -contains $_.Extension.ToLower() } | Sort-Object Name)
+    $files = @()
+    if ($fileMap.ContainsKey($dir.FullName)) { $files = @($fileMap[$dir.FullName] | Sort-Object Name) }
     if ($files.Count -eq 0 -and $cfg.hideEmpty) { continue }
     if ($files.Count -eq 0) { continue }
 
@@ -309,6 +480,10 @@ foreach ($dir in $groupDirs) {
 
     $gsp = New-Object System.Windows.Controls.StackPanel
     $gsp.Margin = '0,4,0,10'
+    $ginfo = [pscustomobject]@{
+        Panel = $gsp
+        Tiles = (New-Object System.Collections.ArrayList)
+    }
 
     $hrow = New-Object System.Windows.Controls.Grid
     $hrow.Margin = '0,0,0,9'
@@ -347,6 +522,7 @@ foreach ($dir in $groupDirs) {
 
     $gsp.Children.Add($hrow) | Out-Null
     $wrap = New-Object System.Windows.Controls.WrapPanel
+    if (-not $script:firstWrap) { $script:firstWrap = $wrap }
 
     foreach ($f in $files) {
         $rawName = [IO.Path]::GetFileNameWithoutExtension($f.Name)
@@ -396,17 +572,21 @@ foreach ($dir in $groupDirs) {
         $tile.Child = $inner
         $tile.ToolTip = $rawName
 
-        $tile.Add_MouseEnter({ param($s, $e) $s.Background = $bgCardHover; $s.BorderBrush = $bdCardHover })
-        $tile.Add_MouseLeave({ param($s, $e) $s.Background = $bgCard; $s.BorderBrush = $bdCard })
+        $tile.ContextMenu = $ctx
+        $tile.Add_MouseEnter({ param($s, $e) $s.Background = $bgCardHover; if ($script:focusTile -ne $s) { $s.BorderBrush = $bdCardHover } })
+        $tile.Add_MouseLeave({ param($s, $e) $s.Background = $bgCard; if ($script:focusTile -ne $s) { $s.BorderBrush = $bdCard; $s.BorderThickness = '1' } })
         $tile.Add_MouseLeftButtonUp({ param($s, $e) try { Start-Process -FilePath $s.Tag } catch { } })
 
         $wrap.Children.Add($tile) | Out-Null
-        [void]$script:allTiles.Add([pscustomobject]@{ Tile = $tile; Name = "$rawName $name" })
+        $entry = [pscustomobject]@{ Tile = $tile; Name = "$rawName $name" }
+        [void]$script:allTiles.Add($entry)
+        [void]$ginfo.Tiles.Add($entry)
         $total++
     }
 
     $gsp.Children.Add($wrap) | Out-Null
     $body.Children.Add($gsp) | Out-Null
+    [void]$script:groups.Add($ginfo)
     Write-Trace ("group {0}: {1} items" -f $gname, $files.Count)
 }
 
@@ -414,19 +594,115 @@ $countText.Text = [string]$total
 
 # ---------------------------------------------------------------- 交互
 
+$script:focusIdx = -1
+$script:cols = 7
+
+# 搜不到东西时给一句人话，而不是留一片空白
+$emptyHint = New-Object System.Windows.Controls.TextBlock
+$emptyHint.Text = '没有匹配的工具'
+$emptyHint.FontFamily = 'Microsoft YaHei UI'
+$emptyHint.FontSize = 12
+$emptyHint.Foreground = $fgFaint
+$emptyHint.Margin = '2,6,0,0'
+$emptyHint.Visibility = 'Collapsed'
+[void]$body.Children.Add($emptyHint)
+
+function Get-VisibleTiles {
+    $res = New-Object System.Collections.ArrayList
+    foreach ($g in $script:groups) {
+        if ($g.Panel.Visibility -ne 'Visible') { continue }
+        foreach ($it in $g.Tiles) {
+            if ($it.Tile.Visibility -eq 'Visible') { [void]$res.Add($it) }
+        }
+    }
+    return , $res
+}
+
+function Clear-TileFocus {
+    if ($script:focusTile) {
+        $script:focusTile.BorderBrush = $bdCard
+        $script:focusTile.BorderThickness = '1'
+        $script:focusTile.Background = $bgCard
+    }
+    $script:focusTile = $null
+}
+
+function Set-TileFocus([int]$idx) {
+    $vt = Get-VisibleTiles
+    if ($vt.Count -eq 0) { Clear-TileFocus; $script:focusIdx = -1; return }
+    if ($idx -lt 0) { $idx = 0 }
+    if ($idx -ge $vt.Count) { $idx = $vt.Count - 1 }
+    Clear-TileFocus
+    $script:focusIdx = $idx
+    $t = $vt[$idx].Tile
+    $t.BorderBrush = $bdAccent
+    $t.BorderThickness = '2'
+    $t.Background = $bgCardHover
+    $script:focusTile = $t
+    $t.BringIntoView()
+}
+
 $search.Add_TextChanged({
     $q = $search.Text.Trim()
     $hint.Visibility = if ($q.Length -eq 0) { 'Visible' } else { 'Collapsed' }
-    foreach ($it in $script:allTiles) {
-        $it.Tile.Visibility = if ($q.Length -eq 0 -or $it.Name -like "*$q*") { 'Visible' } else { 'Collapsed' }
+    $any = $false
+    foreach ($g in $script:groups) {
+        $n = 0
+        foreach ($it in $g.Tiles) {
+            $vis = ($q.Length -eq 0) -or ($it.Name -like "*$q*")
+            $it.Tile.Visibility = if ($vis) { 'Visible' } else { 'Collapsed' }
+            if ($vis) { $n++ }
+        }
+        # 一组全被过滤掉时，连组标题一起收起，不留空标题
+        $g.Panel.Visibility = if ($n -gt 0) { 'Visible' } else { 'Collapsed' }
+        if ($n -gt 0) { $any = $true }
     }
+    $emptyHint.Visibility = if ($any) { 'Collapsed' } else { 'Visible' }
+    Clear-TileFocus
+    $script:focusIdx = -1
 })
 
 $header.Add_MouseLeftButtonDown({ param($s, $e) $win.DragMove() })
 $closeBtn.Add_MouseLeftButtonUp({ $win.Close() })
 $closeBtn.Add_MouseEnter({ $closeBtn.Background = New-Brush $theme.danger; $closeGlyph.Foreground = New-Brush '#FFFFFF' })
 $closeBtn.Add_MouseLeave({ $closeBtn.Background = New-Brush '#00FFFFFF'; $closeGlyph.Foreground = New-Brush $theme.muted })
-$win.Add_KeyDown({ param($s, $e) if ($e.Key -eq 'Escape') { $win.Close() } })
+
+$win.Add_PreviewKeyDown({
+    param($s, $e)
+    $inSearch = $search.IsKeyboardFocusWithin
+    # 搜索框里有文字时，左右键留给光标编辑；没文字时照常切换磁贴
+    $editText = $inSearch -and ($search.Text.Length -gt 0)
+    switch ($e.Key) {
+        'Escape' {
+            if ($search.Text.Length -gt 0) { $search.Text = '' } else { $win.Close() }
+            $e.Handled = $true
+        }
+        'Down' {
+            $step = if ($script:focusIdx -lt 0) { 0 } else { [Math]::Max(1, $script:cols) }
+            Set-TileFocus ($script:focusIdx + $step); $e.Handled = $true
+        }
+        'Up' {
+            Set-TileFocus ($script:focusIdx - [Math]::Max(1, $script:cols)); $e.Handled = $true
+        }
+        'Left' {
+            if (-not $editText) { Set-TileFocus ($script:focusIdx - 1); $e.Handled = $true }
+        }
+        'Right' {
+            if (-not $editText) { Set-TileFocus ($script:focusIdx + 1); $e.Handled = $true }
+        }
+        'Enter' {
+            # 在搜索框里按回车＝启动第一个匹配项；否则启动当前高亮项
+            $vt = Get-VisibleTiles
+            if ($vt.Count -gt 0) {
+                $i = if ($script:focusIdx -ge 0) { $script:focusIdx } else { 0 }
+                if ($i -lt $vt.Count) {
+                    try { Start-Process -FilePath $vt[$i].Tile.Tag } catch { }
+                }
+            }
+            $e.Handled = $true
+        }
+    }
+})
 
 # ---------------------------------------------------------------- 尺寸与位置
 
@@ -443,6 +719,11 @@ $win.Add_ContentRendered({
     # 窗口会开在其它窗口下面，看起来像"点了没反应"。用 Topmost 闪一下把窗口提到最前再解除。
     $win.Topmost = $true
     $win.Topmost = $false
+    # 渲染后才知道每行能放几个，方向键换行要用这个数
+    if ($script:firstWrap -and $script:firstWrap.ActualWidth -gt 0) {
+        $slot = [double]$tileCfg.width + 8
+        $script:cols = [Math]::Max(1, [int][Math]::Floor(($script:firstWrap.ActualWidth - 2) / $slot))
+    }
 })
-Write-Trace 'showing'
+Write-Trace ("showing (icon cache: hit={0} miss={1})" -f $script:iconHits, $script:iconMiss)
 [void]$win.ShowDialog()

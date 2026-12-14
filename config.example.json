@@ -1,0 +1,42 @@
+{
+  "title": "工具面板",
+  "toolsRoot": "%USERPROFILE%\\Desktop\\Tools",
+  "hint": "搜索…",
+  "footer": "输入筛选 · 单击启动 · Esc 关闭",
+  "extensions": [ ".lnk", ".url", ".ps1", ".exe" ],
+  "hideEmpty": true,
+  "window": {
+    "width": 880,
+    "height": 646,
+    "cornerRadius": 18,
+    "maxScreenRatio": 0.92
+  },
+  "tile": {
+    "width": 96,
+    "height": 104,
+    "icon": 34,
+    "radius": 11
+  },
+  "theme": {
+    "background": "#131317",
+    "border": "#2A2A36",
+    "card": "#1B1B22",
+    "cardHover": "#262631",
+    "cardBorder": "#212129",
+    "cardBorderHover": "#34344A",
+    "text": "#DDDDE6",
+    "muted": "#7B7B8A",
+    "faint": "#43434F",
+    "input": "#1C1C23",
+    "scrollbar": "#3A3A46",
+    "accent": "#4C8DFF",
+    "danger": "#FF5C5C"
+  },
+  "groups": [
+    { "name": "System", "color": "#4C8DFF" },
+    { "name": "Dev", "color": "#8C6BFF" },
+    { "name": "Media", "color": "#FF8A3D" },
+    { "name": "Network", "color": "#2FD4A0" },
+    { "name": "AI", "color": "#FF5C8A" }
+  ]
+}

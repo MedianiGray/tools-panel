@@ -1,0 +1,14 @@
+# 本机配置文件，不进版本库
+config.json
+
+# 运行产物
+*.log
+*.tmp
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# 编辑器
+.vs/
+.vscode/
+.idea/

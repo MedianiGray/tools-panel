@@ -6,6 +6,9 @@
     配置：同目录 config.json（首次运行自动生成）
     启动：launch.vbs（无窗口）或直接 powershell -File panel.ps1
     参数：-ClearCache  清空图标缓存（换了快捷方式图标后跑一次）
+
+    注意：本文件必须保存为「UTF-8 带 BOM」。Windows PowerShell 5.1 会把
+    无 BOM 的 .ps1 当 GBK 读，中文字符串会整片乱码、语法直接报错。
 #>
 
 param(
@@ -56,6 +59,9 @@ function New-DefaultConfig {
             [ordered]@{ name = 'Network';  color = '#2FD4A0' }
             [ordered]@{ name = 'AI';       color = '#FF5C8A' }
         )
+        # 显示名与组内顺序的自定义结果，由面板内的「自定义」页写回
+        names       = @{}
+        order       = @{}
     }
 }
 
@@ -270,6 +276,100 @@ $xamlTemplate = @'
         </Setter.Value>
       </Setter>
     </Style>
+
+    <!-- 自定义页用到的按钮与列表样式 -->
+    <Style x:Key="PBtn" TargetType="Button">
+      <Setter Property="Background" Value="@@CARD@@"/>
+      <Setter Property="Foreground" Value="@@FG@@"/>
+      <Setter Property="BorderBrush" Value="@@BD@@"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="Padding" Value="11,5"/>
+      <Setter Property="FontFamily" Value="Microsoft YaHei UI"/>
+      <Setter Property="FontSize" Value="12"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="b" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}"
+                    BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="7" Padding="{TemplateBinding Padding}">
+              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="b" Property="Background" Value="@@HOVER@@"/>
+              </Trigger>
+              <Trigger Property="IsPressed" Value="True">
+                <Setter TargetName="b" Property="Opacity" Value="0.75"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <!-- 主操作按钮：保存这类"按下去就生效"的动作用实心主色，和一堆次要按钮区分开 -->
+    <Style x:Key="PBtnPrimary" TargetType="Button">
+      <Setter Property="Background" Value="@@ACC@@"/>
+      <Setter Property="Foreground" Value="#FFFFFF"/>
+      <Setter Property="BorderBrush" Value="@@ACC@@"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="Padding" Value="11,5"/>
+      <Setter Property="FontFamily" Value="Microsoft YaHei UI"/>
+      <Setter Property="FontSize" Value="12"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="b" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}"
+                    BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="7" Padding="{TemplateBinding Padding}">
+              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="b" Property="Opacity" Value="0.88"/>
+              </Trigger>
+              <Trigger Property="IsPressed" Value="True">
+                <Setter TargetName="b" Property="Opacity" Value="0.72"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <Style TargetType="ListBox">
+      <Setter Property="Background" Value="Transparent"/>
+      <Setter Property="BorderThickness" Value="0"/>
+      <Setter Property="Foreground" Value="@@FG@@"/>
+      <Setter Property="ScrollViewer.HorizontalScrollBarVisibility" Value="Disabled"/>
+    </Style>
+    <Style TargetType="ListBoxItem">
+      <Setter Property="Foreground" Value="@@FG@@"/>
+      <Setter Property="FontFamily" Value="Microsoft YaHei UI"/>
+      <Setter Property="FontSize" Value="12.5"/>
+      <Setter Property="Padding" Value="9,6"/>
+      <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="ListBoxItem">
+            <Border x:Name="b" Background="Transparent" CornerRadius="6" Padding="{TemplateBinding Padding}" Margin="0,1">
+              <ContentPresenter VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="b" Property="Background" Value="@@HOVER@@"/>
+              </Trigger>
+              <Trigger Property="IsSelected" Value="True">
+                <Setter TargetName="b" Property="Background" Value="@@HOVER@@"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
     </Window.Resources>
 
   <Border CornerRadius="@@R@@" Background="@@BG@@" BorderBrush="@@BD@@" BorderThickness="1">
@@ -284,6 +384,7 @@ $xamlTemplate = @'
         <Grid.ColumnDefinitions>
           <ColumnDefinition Width="Auto"/>
           <ColumnDefinition Width="*"/>
+          <ColumnDefinition Width="Auto"/>
           <ColumnDefinition Width="Auto"/>
         </Grid.ColumnDefinitions>
         <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
@@ -302,16 +403,84 @@ $xamlTemplate = @'
                      FontFamily="Microsoft YaHei UI" FontSize="12.5" Margin="11,0,8,0" VerticalContentAlignment="Center"/>
           </Grid>
         </Border>
-        <Border x:Name="CloseBtn" Grid.Column="2" Width="28" Height="28" CornerRadius="7" Background="Transparent"
+        <Border x:Name="EditBtn" Grid.Column="2" Width="28" Height="28" CornerRadius="7" Background="Transparent"
+                VerticalAlignment="Center" Margin="0,0,4,0" Cursor="Hand" ToolTip="自定义">
+          <TextBlock x:Name="EditGlyph" Text="⚙" FontSize="14" Foreground="@@MUTED@@"
+                     HorizontalAlignment="Center" VerticalAlignment="Center"/>
+        </Border>
+        <Border x:Name="CloseBtn" Grid.Column="3" Width="28" Height="28" CornerRadius="7" Background="Transparent"
                 VerticalAlignment="Center" Cursor="Hand">
           <TextBlock x:Name="CloseGlyph" Text="✕" FontSize="13" Foreground="@@MUTED@@"
                      HorizontalAlignment="Center" VerticalAlignment="Center"/>
         </Border>
       </Grid>
 
-      <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" Margin="26,0,12,0" Padding="0,0,10,0">
-        <StackPanel x:Name="Body"/>
-      </ScrollViewer>
+      <Grid Grid.Row="1">
+        <ScrollViewer x:Name="MainScroll" VerticalScrollBarVisibility="Auto" Margin="26,0,12,0" Padding="0,0,10,0">
+          <StackPanel x:Name="Body"/>
+        </ScrollViewer>
+
+        <Grid x:Name="SettingsRoot" Visibility="Collapsed" Margin="26,0,14,8">
+          <Grid.RowDefinitions>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+          </Grid.RowDefinitions>
+
+          <Grid Grid.Row="0">
+            <Grid.ColumnDefinitions>
+              <ColumnDefinition Width="170"/>
+              <ColumnDefinition Width="14"/>
+              <ColumnDefinition Width="*"/>
+            </Grid.ColumnDefinitions>
+
+            <Border Grid.Column="0" Background="@@INPUT@@" BorderBrush="@@BD@@" BorderThickness="1" CornerRadius="10" Padding="8">
+              <DockPanel>
+                <TextBlock DockPanel.Dock="Top" Text="分组" FontFamily="Microsoft YaHei UI" FontSize="11.5"
+                           Foreground="@@MUTED@@" Margin="4,2,0,7"/>
+                <StackPanel DockPanel.Dock="Bottom" Orientation="Horizontal" Margin="0,9,0,0">
+                  <Button x:Name="AddGroupBtn" Content="新建" Style="{StaticResource PBtn}" Width="58"/>
+                  <Button x:Name="DelGroupBtn" Content="删除" Style="{StaticResource PBtn}" Width="58" Margin="8,0,0,0"/>
+                </StackPanel>
+                <ListBox x:Name="GroupList"/>
+              </DockPanel>
+            </Border>
+
+            <Border Grid.Column="2" Background="@@INPUT@@" BorderBrush="@@BD@@" BorderThickness="1" CornerRadius="10" Padding="8">
+              <DockPanel>
+                <TextBlock x:Name="ToolsTitle" DockPanel.Dock="Top" Text="工具" FontFamily="Microsoft YaHei UI"
+                           FontSize="11.5" Foreground="@@MUTED@@" Margin="4,2,0,7"/>
+                <StackPanel DockPanel.Dock="Bottom" Orientation="Horizontal" Margin="0,9,0,0">
+                  <Button x:Name="AddToolBtn" Content="添加工具" Style="{StaticResource PBtn}"/>
+                  <Button x:Name="RenameBtn" Content="重命名" Style="{StaticResource PBtn}" Margin="8,0,0,0"/>
+                  <Button x:Name="UpBtn" Content="上移" Style="{StaticResource PBtn}" Margin="8,0,0,0"/>
+                  <Button x:Name="DownBtn" Content="下移" Style="{StaticResource PBtn}" Margin="8,0,0,0"/>
+                  <Button x:Name="DelToolBtn" Content="移除" Style="{StaticResource PBtn}" Margin="8,0,0,0"/>
+                </StackPanel>
+                <ListBox x:Name="ToolList"/>
+              </DockPanel>
+            </Border>
+          </Grid>
+
+          <Grid Grid.Row="1" Margin="0,12,0,0">
+            <Grid.ColumnDefinitions>
+              <ColumnDefinition Width="Auto"/>
+              <ColumnDefinition Width="*"/>
+              <ColumnDefinition Width="Auto"/>
+              <ColumnDefinition Width="Auto"/>
+            </Grid.ColumnDefinitions>
+            <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+              <TextBlock Text="主题" FontFamily="Microsoft YaHei UI" FontSize="12" Foreground="@@MUTED@@"
+                         VerticalAlignment="Center" Margin="2,0,9,0"/>
+              <StackPanel x:Name="ThemeDots" Orientation="Horizontal" VerticalAlignment="Center"/>
+              <TextBlock Text="磁贴" FontFamily="Microsoft YaHei UI" FontSize="12" Foreground="@@MUTED@@"
+                         VerticalAlignment="Center" Margin="22,0,9,0"/>
+              <StackPanel x:Name="SizeDots" Orientation="Horizontal" VerticalAlignment="Center"/>
+            </StackPanel>
+            <Button x:Name="CancelEditBtn" Grid.Column="2" Content="取消" Style="{StaticResource PBtn}" Width="76"/>
+            <Button x:Name="SaveBtn" Grid.Column="3" Content="保存并应用" Style="{StaticResource PBtnPrimary}" Width="104" Margin="8,0,0,0"/>
+          </Grid>
+        </Grid>
+      </Grid>
 
       <TextBlock Grid.Row="2" Text="@@FOOT@@" FontFamily="Microsoft YaHei UI"
                  FontSize="10.5" Foreground="@@FAINT@@" Margin="28,8,0,14"/>
@@ -349,6 +518,24 @@ $countText = $win.FindName('CountText')
 $closeBtn  = $win.FindName('CloseBtn')
 $closeGlyph= $win.FindName('CloseGlyph')
 $header    = $win.FindName('Header')
+$editBtn   = $win.FindName('EditBtn')
+$editGlyph = $win.FindName('EditGlyph')
+$mainScroll= $win.FindName('MainScroll')
+$settingsRoot = $win.FindName('SettingsRoot')
+$groupList = $win.FindName('GroupList')
+$toolList  = $win.FindName('ToolList')
+$toolsTitle= $win.FindName('ToolsTitle')
+$addGroupBtn = $win.FindName('AddGroupBtn')
+$delGroupBtn = $win.FindName('DelGroupBtn')
+$addToolBtn  = $win.FindName('AddToolBtn')
+$renameBtn   = $win.FindName('RenameBtn')
+$upBtn       = $win.FindName('UpBtn')
+$downBtn     = $win.FindName('DownBtn')
+$delToolBtn  = $win.FindName('DelToolBtn')
+$cancelEditBtn = $win.FindName('CancelEditBtn')
+$saveBtn     = $win.FindName('SaveBtn')
+$themeDots   = $win.FindName('ThemeDots')
+$sizeDots    = $win.FindName('SizeDots')
 Write-Trace 'xaml parsed'
 
 # ---------------------------------------------------------------- 构建磁贴
@@ -448,6 +635,12 @@ foreach ($g in $cfg.groups) { $configured += [string]$g.name }
 $colorMap = @{}
 foreach ($g in $cfg.groups) { $colorMap[[string]$g.name] = [string]$g.color }
 
+# 自定义页存下来的显示名和组内顺序
+$namesMap = @{}
+if ($cfg.names) { foreach ($p in $cfg.names.PSObject.Properties) { $namesMap[$p.Name] = [string]$p.Value } }
+$orderMap = @{}
+if ($cfg.order) { foreach ($p in $cfg.order.PSObject.Properties) { $orderMap[$p.Name] = @($p.Value | ForEach-Object { [string]$_ }) } }
+
 $groupDirs = @()
 if (Test-Path -LiteralPath $root) {
     $allDirs = @(Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue | Sort-Object Name)
@@ -472,6 +665,12 @@ foreach ($fi in @(Get-ChildItem -LiteralPath $root -File -Recurse -Depth 1 -Erro
 foreach ($dir in $groupDirs) {
     $files = @()
     if ($fileMap.ContainsKey($dir.FullName)) { $files = @($fileMap[$dir.FullName] | Sort-Object Name) }
+    # 自定义页调整过的组内顺序优先，没列到的按名字排在后面
+    $ord = @()
+    if ($orderMap.ContainsKey($dir.Name)) { $ord = @($orderMap[$dir.Name]) }
+    if ($ord.Count -gt 0) {
+        $files = @($files | Sort-Object @{ Expression = { $i = [Array]::IndexOf($ord, $_.Name); if ($i -lt 0) { 9999 } else { $i } } }, Name)
+    }
     if ($files.Count -eq 0 -and $cfg.hideEmpty) { continue }
     if ($files.Count -eq 0) { continue }
 
@@ -527,6 +726,9 @@ foreach ($dir in $groupDirs) {
     foreach ($f in $files) {
         $rawName = [IO.Path]::GetFileNameWithoutExtension($f.Name)
         $name = Get-DisplayName $f.Name
+        # 自定义显示名优先于从文件名推出来的名字
+        $nameKey = "$gname/$($f.Name)"
+        if ($namesMap.ContainsKey($nameKey)) { $name = $namesMap[$nameKey] }
 
         $tile = New-Object System.Windows.Controls.Border
         $tile.Width = $tileCfg.width
@@ -591,6 +793,702 @@ foreach ($dir in $groupDirs) {
 }
 
 $countText.Text = [string]$total
+
+# ---------------------------------------------------------------- 自定义页
+# 设计取舍：不引入第二个窗口，直接在同一个面板里切换视图。
+# 内存里维护一份“草稿”（分组 + 工具），点保存时一次性落盘：写 config.json、
+# 建/改/删目录、移动或回收文件，然后重启自己让改动立即生效。
+
+$script:themePresets = [ordered]@{
+    '深色' = [ordered]@{
+        background = '#131317'; border = '#2A2A36'; card = '#1B1B22'; cardHover = '#262631'
+        cardBorder = '#212129'; cardBorderHover = '#34344A'; text = '#DDDDE6'; muted = '#7B7B8A'
+        faint = '#43434F'; input = '#1C1C23'; scrollbar = '#3A3A46'; accent = '#4C8DFF'; danger = '#FF5C5C'
+    }
+    '浅色' = [ordered]@{
+        background = '#F2F3F5'; border = '#DCDEE3'; card = '#FFFFFF'; cardHover = '#E9ECF2'
+        cardBorder = '#E4E7EC'; cardBorderHover = '#C6CCD8'; text = '#24262C'; muted = '#6B7280'
+        faint = '#A6ACB8'; input = '#FFFFFF'; scrollbar = '#C6CBD4'; accent = '#3B7DD8'; danger = '#D9483F'
+    }
+    '墨绿' = [ordered]@{
+        background = '#0F1614'; border = '#22322D'; card = '#152220'; cardHover = '#1D302B'
+        cardBorder = '#1B2A26'; cardBorderHover = '#2C443C'; text = '#D6E4DE'; muted = '#7C958C'
+        faint = '#41544D'; input = '#142120'; scrollbar = '#2E443B'; accent = '#35C08A'; danger = '#E0655C'
+    }
+    '米白' = [ordered]@{
+        background = '#EDE7DC'; border = '#D8CFBF'; card = '#F8F4EC'; cardHover = '#EFE8DB'
+        cardBorder = '#DED5C6'; cardBorderHover = '#C4B8A4'; text = '#3A332A'; muted = '#7D7261'
+        faint = '#B3A896'; input = '#FBF8F2'; scrollbar = '#CFC4B2'; accent = '#B4763A'; danger = '#B5503F'
+    }
+}
+
+$script:sizePresets = [ordered]@{
+    '小' = [ordered]@{ width = 84;  height = 92;  icon = 30; radius = 10 }
+    '中' = [ordered]@{ width = 96;  height = 104; icon = 34; radius = 11 }
+    '大' = [ordered]@{ width = 112; height = 120; icon = 40; radius = 12 }
+}
+
+$script:groupColors = @('#4C8DFF', '#8C6BFF', '#FF8A3D', '#2FD4A0', '#FF5C8A', '#E0B44F', '#4FD1C5', '#9AA5B1')
+
+# 当前主题 / 尺寸：按配置里的值反推是哪一个预设
+$script:draftTheme = '深色'
+foreach ($k in $script:themePresets.Keys) {
+    if ([string]$theme.background -eq $script:themePresets[$k].background) { $script:draftTheme = $k }
+}
+$script:draftSize = '中'
+foreach ($k in $script:sizePresets.Keys) {
+    if ([int]$tileCfg.width -eq [int]$script:sizePresets[$k].width) { $script:draftSize = $k }
+}
+
+$script:editing       = $false
+$script:draftGroups   = New-Object System.Collections.ArrayList
+$script:draftTools    = New-Object System.Collections.ArrayList
+$script:currentGroup  = ''
+$script:pendingGroups = New-Object System.Collections.ArrayList   # 待移入回收站的组
+$script:pendingFiles  = New-Object System.Collections.ArrayList   # 待移入回收站的文件
+
+# ------------------------------------------------------------------ 弹窗
+# 不用系统 MessageBox / VB InputBox：那两个灰白框在深色面板上极其突兀，
+# 浅色主题下也对不上边角。这里做一套同风格弹窗，颜色全部取自当前主题。
+function New-DialogShell([string]$title) {
+    $d = New-Object System.Windows.Window
+    $d.WindowStyle = 'None'
+    $d.AllowsTransparency = $true
+    $d.Background = 'Transparent'
+    $d.ShowInTaskbar = $false
+    $d.ResizeMode = 'NoResize'
+    $d.WindowStartupLocation = 'CenterOwner'
+    $d.Topmost = $true
+    try { $d.Owner = $win } catch { }
+
+    $bd = New-Object System.Windows.Controls.Border
+    $bd.CornerRadius = '14'
+    $bd.BorderThickness = '1'
+    $bd.Background = New-Brush $theme.card
+    $bd.BorderBrush = New-Brush $theme.border
+    $bd.Padding = '20,16,20,16'
+    $shadow = New-Object System.Windows.Media.Effects.DropShadowEffect
+    $shadow.BlurRadius = 26; $shadow.ShadowDepth = 0; $shadow.Opacity = 0.45
+    $shadow.Color = [System.Windows.Media.Color]::FromRgb(0, 0, 0)
+    $bd.Effect = $shadow
+    $d.Content = $bd
+
+    $sp = New-Object System.Windows.Controls.StackPanel
+    $bd.Child = $sp
+
+    if ($title) {
+        $t = New-Object System.Windows.Controls.TextBlock
+        $t.Text = $title
+        $t.FontFamily = 'Microsoft YaHei UI'
+        $t.FontSize = 12.5
+        $t.Foreground = New-Brush $theme.muted
+        $t.Margin = '0,0,0,8'
+        [void]$sp.Children.Add($t)
+    }
+    return @{ Win = $d; Stack = $sp }
+}
+
+function New-DialogButton([string]$text, [bool]$primary) {
+    $b = New-Object System.Windows.Controls.Border
+    $b.CornerRadius = '9'
+    $b.Padding = '15,6,15,6'
+    $b.Cursor = 'Hand'
+    $b.Margin = '8,0,0,0'
+    if ($primary) { $b.Background = New-Brush $theme.accent } else { $b.Background = New-Brush $theme.input }
+    $b.BorderThickness = '1'
+    if ($primary) { $b.BorderBrush = New-Brush $theme.accent } else { $b.BorderBrush = New-Brush $theme.border }
+    $tb = New-Object System.Windows.Controls.TextBlock
+    $tb.Text = $text
+    $tb.FontFamily = 'Microsoft YaHei UI'
+    $tb.FontSize = 12.5
+    if ($primary) { $tb.Foreground = New-Brush '#FFFFFF' } else { $tb.Foreground = New-Brush $theme.text }
+    $b.Child = $tb
+    return $b
+}
+
+function New-DialogText([string]$text, [string]$size = '13', [string]$color = '') {
+    $t = New-Object System.Windows.Controls.TextBlock
+    $t.Text = $text
+    $t.TextWrapping = 'Wrap'
+    $t.FontFamily = 'Microsoft YaHei UI'
+    $t.FontSize = [double]$size
+    $t.LineHeight = 21
+    if ($color) { $t.Foreground = New-Brush $color } else { $t.Foreground = New-Brush $theme.text }
+    return $t
+}
+
+function New-DialogRow {
+    $r = New-Object System.Windows.Controls.StackPanel
+    $r.Orientation = 'Horizontal'
+    $r.HorizontalAlignment = 'Right'
+    $r.Margin = '0,16,0,0'
+    return $r
+}
+
+function Show-Msg([string]$text, [string]$kind = 'Info') {
+    $sh = New-DialogShell ''
+    $sh.Win.Width = 400
+    $sh.Win.SizeToContent = 'Height'
+
+    $body = New-DialogText $text
+    $body.Width = 348
+    [void]$sh.Stack.Children.Add($body)
+
+    $row = New-DialogRow
+    [void]$sh.Stack.Children.Add($row)
+
+    $script:dialogAnswer = 'No'
+    $sh.Win.Add_PreviewKeyDown({
+        param($s, $e)
+        if ($e.Key -eq 'Escape') {
+            $script:dialogAnswer = 'No'; $sh.Win.Close(); $e.Handled = $true
+        } elseif ($e.Key -eq 'Enter') {
+            if ($kind -eq 'Ask') { $script:dialogAnswer = 'Yes' }
+            $sh.Win.Close(); $e.Handled = $true
+        }
+    })
+
+    if ($kind -eq 'Ask') {
+        $no = New-DialogButton '取消' $false
+        $yes = New-DialogButton '确定' $true
+        $no.Add_MouseLeftButtonUp({ $script:dialogAnswer = 'No'; $sh.Win.Close() })
+        $yes.Add_MouseLeftButtonUp({ $script:dialogAnswer = 'Yes'; $sh.Win.Close() })
+        [void]$row.Children.Add($no)
+        [void]$row.Children.Add($yes)
+    } else {
+        $ok = New-DialogButton '知道了' $true
+        $ok.Add_MouseLeftButtonUp({ $sh.Win.Close() })
+        [void]$row.Children.Add($ok)
+    }
+
+    [void]$sh.Win.ShowDialog()
+    if ($kind -eq 'Ask') { return $script:dialogAnswer }
+}
+
+function Ask-Text([string]$prompt, [string]$default = '') {
+    $sh = New-DialogShell ''
+    $sh.Win.Width = 400
+    $sh.Win.SizeToContent = 'Height'
+
+    $lb = New-DialogText $prompt '12.5' $theme.text
+    $lb.Width = 348
+    $lb.Margin = '0,0,0,2'
+    [void]$sh.Stack.Children.Add($lb)
+
+    $box = New-Object System.Windows.Controls.TextBox
+    $box.Text = $default
+    $box.FontFamily = 'Microsoft YaHei UI'
+    $box.FontSize = 13.5
+    $box.Padding = '10,8,10,8'
+    $box.Margin = '0,10,0,0'
+    $box.BorderThickness = '1'
+    $box.Background = New-Brush $theme.input
+    $box.Foreground = New-Brush $theme.text
+    $box.BorderBrush = New-Brush $theme.border
+    $box.CaretBrush = New-Brush $theme.text
+    $box.SelectionBrush = New-Brush $theme.accent
+    [void]$sh.Stack.Children.Add($box)
+
+    $row = New-DialogRow
+    [void]$sh.Stack.Children.Add($row)
+
+    $script:dialogText = $null
+    $no = New-DialogButton '取消' $false
+    $yes = New-DialogButton '确定' $true
+    $no.Add_MouseLeftButtonUp({ $sh.Win.Close() })
+    $yes.Add_MouseLeftButtonUp({ $script:dialogText = $box.Text; $sh.Win.Close() })
+    [void]$row.Children.Add($no)
+    [void]$row.Children.Add($yes)
+
+    $box.Add_PreviewKeyDown({
+        param($s, $e)
+        if ($e.Key -eq 'Enter') { $script:dialogText = $box.Text; $sh.Win.Close(); $e.Handled = $true }
+        elseif ($e.Key -eq 'Escape') { $sh.Win.Close(); $e.Handled = $true }
+    })
+
+    $sh.Win.Add_Loaded({ $box.Focus() | Out-Null; $box.SelectAll() })
+    [void]$sh.Win.ShowDialog()
+    return $script:dialogText
+}
+
+function Recycle-File([string]$path) {
+    if (-not (Test-Path -LiteralPath $path)) { return }
+    Add-Type -AssemblyName Microsoft.VisualBasic
+    [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile(
+        $path, 'OnlyErrorDialogs', 'SendToRecycleBin')
+}
+
+function Recycle-Dir([string]$path) {
+    if (-not (Test-Path -LiteralPath $path)) { return }
+    Add-Type -AssemblyName Microsoft.VisualBasic
+    [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory(
+        $path, 'OnlyErrorDialogs', 'SendToRecycleBin')
+}
+
+# 从磁盘重新读一遍，作为编辑草稿。这样即使面板开着时外面改过文件，进来看到的也是实况。
+function Load-EditState {
+    $script:draftGroups.Clear()
+    $script:draftTools.Clear()
+    $script:pendingGroups.Clear()
+    $script:pendingFiles.Clear()
+
+    foreach ($d in $groupDirs) {
+        $c = if ($colorMap.ContainsKey($d.Name)) { $colorMap[$d.Name] } else { $theme.accent }
+        [void]$script:draftGroups.Add([pscustomobject]@{
+            Name = $d.Name; OrigName = $d.Name; Color = $c; Path = $d.FullName; IsNew = $false
+        })
+    }
+
+    foreach ($g in $script:draftGroups) {
+        $ord = @()
+        if ($orderMap.ContainsKey($g.Name)) { $ord = @($orderMap[$g.Name]) }
+        $fs = @(Get-ChildItem -LiteralPath $g.Path -File -ErrorAction SilentlyContinue |
+                Where-Object { $exts -contains $_.Extension.ToLower() } | Sort-Object Name)
+        if ($ord.Count -gt 0) {
+            $fs = @($fs | Sort-Object @{ Expression = { $i = [Array]::IndexOf($ord, $_.Name); if ($i -lt 0) { 9999 } else { $i } } }, Name)
+        }
+        foreach ($f in $fs) {
+            $disp = Get-DisplayName $f.Name
+            $k = "$($g.Name)/$($f.Name)"
+            if ($namesMap.ContainsKey($k)) { $disp = $namesMap[$k] }
+            [void]$script:draftTools.Add([pscustomobject]@{
+                Group = $g.Name; Name = $f.Name; Display = $disp
+                Dir = $g.Path; OrigDir = $g.Path; Source = $f.FullName
+                IsNew = $false; Removed = $false
+            })
+        }
+    }
+
+    if ($script:draftGroups.Count -gt 0) { $script:currentGroup = $script:draftGroups[0].Name }
+    else { $script:currentGroup = '' }
+}
+
+function New-GroupItem($g) {
+    $sp = New-Object System.Windows.Controls.StackPanel
+    $sp.Orientation = 'Horizontal'
+    $bar = New-Object System.Windows.Controls.Border
+    $bar.Width = 3; $bar.Height = 13; $bar.CornerRadius = '2'
+    $bar.Background = New-Brush $g.Color
+    $bar.VerticalAlignment = 'Center'
+    $tb = New-Object System.Windows.Controls.TextBlock
+    $tb.Text = $g.Name
+    $tb.Margin = '8,0,0,0'
+    $tb.FontFamily = 'Microsoft YaHei UI'
+    $tb.FontSize = 12.5
+    $tb.VerticalAlignment = 'Center'
+    [void]$sp.Children.Add($bar)
+    [void]$sp.Children.Add($tb)
+    return $sp
+}
+
+function New-ToolItem($t) {
+    $sp = New-Object System.Windows.Controls.StackPanel
+    $tb = New-Object System.Windows.Controls.TextBlock
+    $tb.Text = $t.Display
+    $tb.FontFamily = 'Microsoft YaHei UI'
+    $tb.FontSize = 12.5
+    $sub = New-Object System.Windows.Controls.TextBlock
+    $sub.Text = $t.Name
+    $sub.FontFamily = 'Microsoft YaHei UI'
+    $sub.FontSize = 10.5
+    $sub.Foreground = New-Brush $theme.muted
+    $sub.Margin = '0,1,0,0'
+    [void]$sp.Children.Add($tb)
+    [void]$sp.Children.Add($sub)
+    return $sp
+}
+
+function Refresh-GroupList {
+    $groupList.Items.Clear()
+    foreach ($g in $script:draftGroups) {
+        [void]$groupList.Items.Add((New-GroupItem $g))
+    }
+    if ($script:currentGroup) {
+        $idx = -1
+        for ($i = 0; $i -lt $script:draftGroups.Count; $i++) {
+            if ($script:draftGroups[$i].Name -eq $script:currentGroup) { $idx = $i; break }
+        }
+        if ($idx -ge 0) { $groupList.SelectedIndex = $idx }
+    }
+}
+
+function Refresh-ToolList {
+    $toolList.Items.Clear()
+    $cur = $script:currentGroup
+    if (-not $cur) { $toolsTitle.Text = '工具'; return }
+    $items = @($script:draftTools | Where-Object { $_.Group -eq $cur })
+    $toolsTitle.Text = "工具 · $cur（$($items.Count)）"
+    if ($items.Count -eq 0) {
+        $hint = New-Object System.Windows.Controls.TextBlock
+        $hint.Text = "这个分组还是空的`n点下方「添加工具」把快捷方式放进来"
+        $hint.FontFamily = 'Microsoft YaHei UI'
+        $hint.FontSize = 12
+        $hint.LineHeight = 22
+        $hint.Foreground = New-Brush $theme.muted
+        $hint.Margin = '2,10,0,0'
+        [void]$toolList.Items.Add($hint)
+        return
+    }
+    foreach ($t in $items) { [void]$toolList.Items.Add((New-ToolItem $t)) }
+}
+
+function Update-Dots {
+    $themeDots.Children.Clear()
+    foreach ($k in $script:themePresets.Keys) {
+        $sel = ($k -eq $script:draftTheme)
+        $b = New-Object System.Windows.Controls.Border
+        $b.Width = 38; $b.Height = 22; $b.CornerRadius = '7'; $b.Margin = '0,0,6,0'
+        $b.Background = New-Brush $script:themePresets[$k].background
+        $b.BorderBrush = if ($sel) { New-Brush $theme.text } else { New-Brush $theme.border }
+        $b.BorderThickness = '2'
+        $b.Cursor = 'Hand'
+        $b.ToolTip = $k
+        $b.Tag = $k
+        # 里面放一根主色小条，背景+主色一起看，才分得清深色与浅色
+        $strip = New-Object System.Windows.Controls.Border
+        $strip.Width = 16; $strip.Height = 4; $strip.CornerRadius = '2'
+        $strip.Background = New-Brush $script:themePresets[$k].accent
+        $strip.HorizontalAlignment = 'Center'; $strip.VerticalAlignment = 'Center'
+        $strip.IsHitTestVisible = $false
+        $b.Child = $strip
+        $b.Add_MouseLeftButtonUp({ param($s, $e) $script:draftTheme = [string]$s.Tag; Update-Dots })
+        [void]$themeDots.Children.Add($b)
+    }
+
+    $sizeDots.Children.Clear()
+    foreach ($k in $script:sizePresets.Keys) {
+        $sel = ($k -eq $script:draftSize)
+        $b = New-Object System.Windows.Controls.Border
+        $b.Width = 36; $b.Height = 24; $b.CornerRadius = '7'; $b.Margin = '0,0,6,0'
+        $b.Background = if ($sel) { New-Brush $theme.accent } else { New-Brush $theme.input }
+        $b.BorderBrush = New-Brush $theme.border
+        $b.BorderThickness = '1'
+        $b.Cursor = 'Hand'
+        $b.Tag = $k
+        $t = New-Object System.Windows.Controls.TextBlock
+        $t.Text = $k; $t.FontSize = 11.5; $t.FontFamily = 'Microsoft YaHei UI'
+        $t.Foreground = if ($sel) { New-Brush '#FFFFFF' } else { New-Brush $theme.muted }
+        $t.HorizontalAlignment = 'Center'; $t.VerticalAlignment = 'Center'
+        $b.Child = $t
+        $b.Add_MouseLeftButtonUp({ param($s, $e) $script:draftSize = [string]$s.Tag; Update-Dots })
+        [void]$sizeDots.Children.Add($b)
+    }
+}
+
+function Enter-Edit {
+    Write-Trace 'enter-edit: start'
+    Load-EditState
+    $script:editing = $true
+    $mainScroll.Visibility = 'Collapsed'
+    $settingsRoot.Visibility = 'Visible'
+    Refresh-GroupList
+    Refresh-ToolList
+    Update-Dots
+    $editGlyph.Foreground = New-Brush $theme.accent
+    Write-Trace 'enter-edit: done'
+}
+
+function Exit-Edit {
+    $script:editing = $false
+    $settingsRoot.Visibility = 'Collapsed'
+    $mainScroll.Visibility = 'Visible'
+    $editGlyph.Foreground = New-Brush $theme.muted
+}
+
+$groupList.Add_SelectionChanged({
+    $i = $groupList.SelectedIndex
+    if ($i -ge 0 -and $i -lt $script:draftGroups.Count) {
+        $script:currentGroup = $script:draftGroups[$i].Name
+        Refresh-ToolList
+    }
+})
+
+# 标题栏整块可拖动，但按钮得先把自己摘出来，否则按下就被 DragMove 抢走，收不到抬起
+foreach ($b in @($editBtn, $closeBtn)) {
+    $b.Add_PreviewMouseLeftButtonDown({ param($s, $e) $e.Handled = $true })
+}
+
+$editBtn.Add_MouseLeftButtonUp({ Write-Trace 'edit btn up'; if ($script:editing) { Exit-Edit } else { Enter-Edit } })
+$cancelEditBtn.Add_Click({ Exit-Edit })
+
+# 新建分组
+$addGroupBtn.Add_Click({
+    Write-Trace 'add-group click'
+    $n = Ask-Text '新分组名称：'
+    Write-Trace ('ask-text returned: ' + $n)
+    if (-not $n) { return }
+    $n = $n.Trim()
+    if (-not $n) { return }
+    foreach ($g in $script:draftGroups) {
+        if ($g.Name -eq $n) { Show-Msg "已存在同名分组：$n" 'Error'; return }
+    }
+    $newPath = Join-Path $root $n
+    [void]$script:draftGroups.Add([pscustomobject]@{
+        Name = $n; OrigName = ''; Color = $theme.accent; Path = $newPath; IsNew = $true
+    })
+    $script:currentGroup = $n
+    Refresh-GroupList
+    Refresh-ToolList
+})
+
+# 删除分组
+$delGroupBtn.Add_Click({
+    $g = $script:draftGroups | Where-Object { $_.Name -eq $script:currentGroup } | Select-Object -First 1
+    if (-not $g) { return }
+    $n = @($script:draftTools | Where-Object { $_.Group -eq $g.Name }).Count
+    $ans = Show-Msg ("确定删除分组「{0}」吗？`n`n它下面的 {1} 个工具会一起移到回收站，保存后才真正执行。" -f $g.Name, $n) 'Ask'
+    if ($ans -ne 'Yes') { return }
+    if (-not $g.IsNew) { [void]$script:pendingGroups.Add($g.Path) }
+    $script:draftGroups.Remove($g)
+    foreach ($t in @($script:draftTools | Where-Object { $_.Group -eq $g.Name })) {
+        $script:draftTools.Remove($t)
+        if (-not $t.IsNew) { [void]$script:pendingFiles.Add($t.Source) }
+    }
+    if ($script:draftGroups.Count -gt 0) { $script:currentGroup = $script:draftGroups[0].Name }
+    else { $script:currentGroup = '' }
+    Refresh-GroupList
+    Refresh-ToolList
+})
+
+# 改分组颜色：右键分组条弹出调色板（4×2 色块，当前色带描边）
+$colorCtx = New-Object System.Windows.Controls.ContextMenu
+$colorCtx.Background = New-Brush $theme.card
+$colorCtx.BorderThickness = '0'
+$colorCtx.Padding = '5'
+$colorCtx.HasDropShadow = $false
+$colorCtx.FocusVisualStyle = $null
+$colorCtx.Template = [System.Windows.Markup.XamlReader]::Parse(@"
+<ControlTemplate xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                 xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                 TargetType="ContextMenu">
+  <Border Background="$($theme.card)" BorderBrush="$($theme.border)" BorderThickness="1" CornerRadius="9" Padding="8">
+    <ItemsPresenter/>
+  </Border>
+</ControlTemplate>
+"@)
+
+$colorHost = New-Object System.Windows.Controls.StackPanel
+$colorTitle = New-Object System.Windows.Controls.TextBlock
+$colorTitle.Text = '分组颜色'
+$colorTitle.FontFamily = 'Microsoft YaHei UI'
+$colorTitle.FontSize = 10.5
+$colorTitle.Foreground = New-Brush $theme.muted
+$colorTitle.Margin = '2,0,0,6'
+[void]$colorHost.Children.Add($colorTitle)
+$colorWrap = New-Object System.Windows.Controls.WrapPanel
+$colorWrap.Width = 108
+[void]$colorHost.Children.Add($colorWrap)
+[void]$colorCtx.Items.Add($colorHost)
+
+function Update-ColorSwatches {
+    $colorWrap.Children.Clear()
+    $g = $script:draftGroups | Where-Object { $_.Name -eq $script:currentGroup } | Select-Object -First 1
+    $curColor = if ($g) { [string]$g.Color } else { '' }
+    foreach ($c in $script:groupColors) {
+        $sw = New-Object System.Windows.Controls.Border
+        $sw.Width = 22; $sw.Height = 22; $sw.CornerRadius = '6'
+        $sw.Margin = '0,0,4,4'
+        $sw.Background = New-Brush $c
+        $sw.Tag = $c
+        $sw.Cursor = 'Hand'
+        $sw.ToolTip = $c
+        if ($curColor -and $c -eq $curColor) {
+            $sw.BorderBrush = New-Brush $theme.text
+            $sw.BorderThickness = '2'
+        } else {
+            $sw.BorderBrush = New-Brush $theme.border
+            $sw.BorderThickness = '1'
+        }
+        $sw.Add_MouseLeftButtonUp({
+            param($s, $e)
+            $gg = $script:draftGroups | Where-Object { $_.Name -eq $script:currentGroup } | Select-Object -First 1
+            if ($gg) { $gg.Color = [string]$s.Tag; Refresh-GroupList; Update-ColorSwatches }
+            $colorCtx.IsOpen = $false
+        })
+        [void]$colorWrap.Children.Add($sw)
+    }
+}
+Update-ColorSwatches
+$colorCtx.Add_Opened({ Update-ColorSwatches })
+$groupList.ContextMenu = $colorCtx
+
+# 添加工具：选文件后按类型处理——快捷方式和网址直接复制，exe 生成一个快捷方式
+$addToolBtn.Add_Click({
+    if (-not $script:currentGroup) { Show-Msg '请先选择一个分组' 'Error'; return }
+    $dlg = New-Object Microsoft.Win32.OpenFileDialog
+    $dlg.Title = '选择要加入的工具'
+    $dlg.Filter = '快捷方式与程序|*.lnk;*.url;*.exe;*.ps1|所有文件|*.*'
+    $dlg.Multiselect = $true
+    if ($dlg.ShowDialog() -ne $true) { return }
+    $g = $script:draftGroups | Where-Object { $_.Name -eq $script:currentGroup } | Select-Object -First 1
+    $added = 0
+    foreach ($src in $dlg.FileNames) {
+        $fname = [IO.Path]::GetFileName($src)
+        $ext = [IO.Path]::GetExtension($src).ToLower()
+        if ($ext -eq '.exe') { $fname = [IO.Path]::GetFileNameWithoutExtension($src) + '.lnk' }
+        $disp = Get-DisplayName $fname
+        [void]$script:draftTools.Add([pscustomobject]@{
+            Group = $g.Name; Name = $fname; Display = $disp
+            Dir = $g.Path; OrigDir = ''; Source = $src
+            IsNew = $true; Removed = $false
+        })
+        $added++
+    }
+    if ($added -gt 0) { Refresh-ToolList }
+})
+
+function Get-SelectedTool {
+    $i = $toolList.SelectedIndex
+    if ($i -lt 0) { return $null }
+    $items = @($script:draftTools | Where-Object { $_.Group -eq $script:currentGroup })
+    if ($i -ge $items.Count) { return $null }
+    return $items[$i]
+}
+
+# 重命名显示名（不动文件名）
+$renameBtn.Add_Click({
+    $t = Get-SelectedTool
+    if (-not $t) { Show-Msg '先在右边选一个工具' 'Error'; return }
+    $n = Ask-Text "给「$($t.Name)」显示成什么名字：" $t.Display
+    if ($null -eq $n) { return }
+    $n = $n.Trim()
+    if (-not $n) { return }
+    $t.Display = $n
+    Refresh-ToolList
+})
+
+$upBtn.Add_Click({
+    $t = Get-SelectedTool
+    if (-not $t) { return }
+    $idx = $script:draftTools.IndexOf($t)
+    for ($j = $idx - 1; $j -ge 0; $j--) {
+        if ($script:draftTools[$j].Group -eq $t.Group) {
+            $script:draftTools.RemoveAt($idx)
+            $script:draftTools.Insert($j, $t)
+            break
+        }
+    }
+    Refresh-ToolList
+    $toolList.SelectedIndex = [Math]::Max(0, $toolList.SelectedIndex - 1)
+})
+
+$downBtn.Add_Click({
+    $t = Get-SelectedTool
+    if (-not $t) { return }
+    $idx = $script:draftTools.IndexOf($t)
+    for ($j = $idx + 1; $j -lt $script:draftTools.Count; $j++) {
+        if ($script:draftTools[$j].Group -eq $t.Group) {
+            $script:draftTools.RemoveAt($idx)
+            $script:draftTools.Insert($j, $t)
+            break
+        }
+    }
+    Refresh-ToolList
+    $toolList.SelectedIndex = [Math]::Min($toolList.Items.Count - 1, $toolList.SelectedIndex + 1)
+})
+
+$delToolBtn.Add_Click({
+    $t = Get-SelectedTool
+    if (-not $t) { return }
+    $ans = Show-Msg ("把「{0}」从面板移除？`n`n保存后文件会移入回收站，不是直接删除。" -f $t.Display) 'Ask'
+    if ($ans -ne 'Yes') { return }
+    if (-not $t.IsNew) { [void]$script:pendingFiles.Add($t.Source) }
+    $script:draftTools.Remove($t)
+    Refresh-ToolList
+})
+
+# 保存：先落文件，再写配置，最后重启自己
+$script:SaveAll = {
+    Write-Trace 'save click'
+    $names = @{}
+    foreach ($g in $script:draftGroups) {
+        if (-not $g.Name.Trim()) { Show-Msg '分组名不能为空' 'Error'; return }
+        if ($names.ContainsKey($g.Name)) { Show-Msg "分组重名：$($g.Name)" 'Error'; return }
+        $names[$g.Name] = 1
+    }
+
+    $errors = New-Object System.Collections.ArrayList
+
+    # 1) 新建的分组建目录
+    foreach ($g in $script:draftGroups) {
+        if (-not $g.IsNew) { continue }
+        try {
+            if (-not (Test-Path -LiteralPath $g.Path)) {
+                New-Item -ItemType Directory -Path $g.Path -Force | Out-Null
+            }
+        } catch { [void]$errors.Add("建目录失败：$($g.Path)") }
+    }
+
+    # 2) 新增的工具落到目标目录
+    foreach ($t in $script:draftTools) {
+        if (-not $t.IsNew) { continue }
+        $dest = Join-Path $t.Dir $t.Name
+        try {
+            if ([IO.Path]::GetExtension($t.Source) -eq '.exe') {
+                $sc = $wshell.CreateShortcut($dest)
+                $sc.TargetPath = $t.Source
+                $sc.WorkingDirectory = [IO.Path]::GetDirectoryName($t.Source)
+                $sc.IconLocation = $t.Source + ',0'
+                $sc.Save()
+            } else {
+                [IO.File]::Copy($t.Source, $dest, $true)
+            }
+            $t.OrigDir = $t.Dir
+            $t.IsNew = $false
+        } catch { [void]$errors.Add("添加失败：$($t.Name)") }
+    }
+
+    # 3) 移入回收站（先收文件，再收空目录）
+    foreach ($f in $script:pendingFiles) {
+        try { Recycle-File $f } catch { [void]$errors.Add("回收失败：$f") }
+    }
+    foreach ($d in $script:pendingGroups) {
+        try { Recycle-Dir $d } catch { [void]$errors.Add("回收分组失败：$d") }
+    }
+
+    # 4) 写配置
+    try {
+        Copy-Item -LiteralPath $cfgPath -Destination ($cfgPath + '.bak') -Force
+        $c = [IO.File]::ReadAllText($cfgPath, [Text.Encoding]::UTF8) | ConvertFrom-Json
+        $c | Add-Member -NotePropertyName groups -NotePropertyValue @(
+            $script:draftGroups | ForEach-Object { [pscustomobject]@{ name = $_.Name; color = $_.Color } }
+        ) -Force
+        $c | Add-Member -NotePropertyName theme -NotePropertyValue ([pscustomobject]$script:themePresets[$script:draftTheme]) -Force
+        $c | Add-Member -NotePropertyName tile -NotePropertyValue ([pscustomobject]$script:sizePresets[$script:draftSize]) -Force
+
+        $nm = [ordered]@{}
+        $od = [ordered]@{}
+        foreach ($g in $script:draftGroups) {
+            $items = @($script:draftTools | Where-Object { $_.Group -eq $g.Name })
+            $od[$g.Name] = @($items | ForEach-Object { $_.Name })
+            foreach ($t in $items) {
+                $auto = Get-DisplayName $t.Name
+                if ($t.Display -ne $auto) { $nm["$($g.Name)/$($t.Name)"] = $t.Display }
+            }
+        }
+        $c | Add-Member -NotePropertyName names -NotePropertyValue ([pscustomobject]$nm) -Force
+        $c | Add-Member -NotePropertyName order -NotePropertyValue ([pscustomobject]$od) -Force
+
+        [IO.File]::WriteAllText($cfgPath, ($c | ConvertTo-Json -Depth 10), (New-Object Text.UTF8Encoding $false))
+    } catch {
+        Show-Msg ("写配置失败：`n" + $_.Exception.Message) 'Error'
+        return
+    }
+
+    if ($errors.Count -gt 0) {
+        Show-Msg ("已保存，但有几处没做成：`n`n" + ($errors -join "`n")) 'Error'
+    }
+
+    # 5) 重新拉起自己，让新配置立即生效
+    try {
+        Start-Process -FilePath 'powershell.exe' -ArgumentList @(
+            '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden',
+            '-File', (Join-Path $here 'panel.ps1')
+        ) | Out-Null
+    } catch { }
+    $win.Close()
+}
+$saveBtn.Add_Click($script:SaveAll)
 
 # ---------------------------------------------------------------- 交互
 
@@ -673,8 +1571,18 @@ $win.Add_PreviewKeyDown({
     # 搜索框里有文字时，左右键留给光标编辑；没文字时照常切换磁贴
     $editText = $inSearch -and ($search.Text.Length -gt 0)
     switch ($e.Key) {
+        'S' {
+            # 编辑模式下 Ctrl+S 直接保存，省得去够右下角那个按钮
+            if ($script:editing -and ([System.Windows.Input.Keyboard]::Modifiers -band [System.Windows.Input.ModifierKeys]::Control)) {
+                & $script:SaveAll
+                $e.Handled = $true
+            }
+        }
         'Escape' {
-            if ($search.Text.Length -gt 0) { $search.Text = '' } else { $win.Close() }
+            # 自定义页里 Esc 只退出编辑，不关窗口
+            if ($script:editing) { Exit-Edit }
+            elseif ($search.Text.Length -gt 0) { $search.Text = '' }
+            else { $win.Close() }
             $e.Handled = $true
         }
         'Down' {
@@ -716,14 +1624,22 @@ $win.Add_ContentRendered({
     $search.Focus() | Out-Null
     $win.Activate() | Out-Null
     # 从快捷方式 / wscript 等后台方式启动时，Windows 的前台锁定会挡住 Activate()，
-    # 窗口会开在其它窗口下面，看起来像"点了没反应"。用 Topmost 闪一下把窗口提到最前再解除。
+    # 窗口会开在其它窗口下面，看起来像"点了没反应"。
+    # 作为启动器常驻置顶：否则别的程序一弹窗就把面板压住，用户以为面板消失了。
     $win.Topmost = $true
-    $win.Topmost = $false
     # 渲染后才知道每行能放几个，方向键换行要用这个数
     if ($script:firstWrap -and $script:firstWrap.ActualWidth -gt 0) {
         $slot = [double]$tileCfg.width + 8
         $script:cols = [Math]::Max(1, [int][Math]::Floor(($script:firstWrap.ActualWidth - 2) / $slot))
     }
+    # 把窗口的实际位置尺寸记到临时目录，方便外部脚本对准（截图、自动化都用它）
+    try {
+        $dpi = [System.Windows.Media.VisualTreeHelper]::GetDpi($win)
+        $dir = Join-Path $env:TEMP 'tools-panel'
+        if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+        Set-Content -Path (Join-Path $dir 'window.txt') -Value ("{0},{1},{2},{3},{4},{5},{6}" -f `
+            $win.Left, $win.Top, $win.ActualWidth, $win.ActualHeight, $dpi.DpiScaleX, $dpi.DpiScaleY, $pid) -Encoding ASCII
+    } catch { }
 })
 Write-Trace ("showing (icon cache: hit={0} miss={1})" -f $script:iconHits, $script:iconMiss)
 [void]$win.ShowDialog()

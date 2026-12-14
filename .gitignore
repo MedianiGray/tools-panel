@@ -1,4 +1,4 @@
-# 本机配置文件，不进版本库
+﻿# 本机配置文件，不进版本库
 config.json
 
 # 运行产物
@@ -12,3 +12,8 @@ Desktop.ini
 .vs/
 .vscode/
 .idea/
+
+# 调试输出与保存备份
+_err*.txt
+_out*.txt
+config.json.bak

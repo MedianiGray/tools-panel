@@ -5,7 +5,7 @@
 用 Windows 自带的 PowerShell 和 WPF 写成，不需要安装运行时、不需要管理员权限、不写注册表、不驻留后台。
 
 **产品介绍页**：<https://medianigray.github.io/tools-panel/>
-**直接下载**：[工具面板.exe（单文件，约 95 KB）](https://github.com/MedianiGray/tools-panel/releases/latest)
+**直接下载**：[ToolsPanel.exe（单文件，约 95 KB）](https://github.com/MedianiGray/tools-panel/releases/latest)
 
 ![screenshot](screenshots/panel.png)
 
@@ -139,7 +139,7 @@ Tools\
 
 **A. exe 版（推荐）**
 
-下载 `工具面板.exe`，放到任意目录，双击即用。`config.json` 会自动生成在 exe 旁边，之后就在那儿编辑。
+下载 `ToolsPanel.exe`，放到任意目录，双击即用。`config.json` 会自动生成在 exe 旁边，之后就在那儿编辑。
 
 exe 里内嵌了完整脚本：首次启动把它解到 `%LOCALAPPDATA%\ToolsPanel\runtime\panel.ps1`，脚本有改动才重写。配置、日志都留在 exe 旁边，不散落到别处。
 
@@ -157,7 +157,7 @@ exe 里内嵌了完整脚本：首次启动把它解到 `%LOCALAPPDATA%\ToolsPan
 powershell -NoProfile -ExecutionPolicy Bypass -File build\build.ps1
 ```
 
-产物在 `dist\工具面板.exe`。脚本会先用 System.Drawing 现场画一枚多尺寸 ico（16/24/32/48/64/128/256），再调系统自带的 `csc.exe` 把 `build\Launcher.cs` 和 `panel.ps1`（作为内嵌资源）编译成单个 exe。不需要联网、不需要装 ps2exe。
+产物在 `dist\ToolsPanel.exe`。脚本会先用 System.Drawing 现场画一枚多尺寸 ico（16/24/32/48/64/128/256），再调系统自带的 `csc.exe` 把 `build\Launcher.cs` 和 `panel.ps1`（作为内嵌资源）编译成单个 exe。不需要联网、不需要装 ps2exe。
 
 ---
 
@@ -247,7 +247,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File build\build.ps1
 panel.ps1        XAML 模板 + 逐项替换主题色 + 用代码动态生成分组与磁贴
 launch.vbs       wscript 拉起 powershell，隐藏窗口，脚本结束进程即退出
 build\Launcher.cs exe 外壳：解出内嵌脚本、把配置目录指到 exe 旁边、拉起 PowerShell
-build\build.ps1  画图标 + 调 csc 编译，一条命令出 dist\工具面板.exe
+build\build.ps1  画图标 + 调 csc 编译，一条命令出 dist\ToolsPanel.exe
 ```
 
 exe 版怎么工作：

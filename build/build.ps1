@@ -6,7 +6,7 @@ $root = Split-Path -Parent $PSScriptRoot
 $build = Join-Path $root 'build'
 $dist = Join-Path $root 'dist'
 $ico = Join-Path $build 'app.ico'
-$exe = Join-Path $dist '工具面板.exe'
+$exe = Join-Path $dist 'ToolsPanel.exe'
 $script = Join-Path $root 'panel.ps1'
 
 Add-Type -AssemblyName System.Drawing

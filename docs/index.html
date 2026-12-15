@@ -209,14 +209,15 @@
 <main class="wrap">
 
   <section class="hero" style="padding-top:78px">
-    <span class="eyebrow"><b>v1.1.0</b> · PowerShell 5.1 + WPF · 不装任何东西</span>
+    <span class="eyebrow"><b>v1.2.0</b> · 单文件 exe · PowerShell 5.1 + WPF · 不装任何东西</span>
     <h1>桌面上的工具，<br><span>一个面板就够。</span></h1>
     <p class="lede">
       把快捷方式丢进文件夹，面板自动认组分色；敲几个字或按方向键就开工具。
       分组、改名、排序、配色、磁贴大小，全在面板里改，不用碰配置文件。
     </p>
     <div class="cta">
-      <a class="btn primary" href="https://github.com/MedianiGray/tools-panel/archive/refs/heads/main.zip">下载 ZIP</a>
+      <a class="btn primary" href="https://github.com/MedianiGray/tools-panel/releases/latest">下载 exe（单文件 · 95 KB）</a>
+      <a class="btn line" href="https://github.com/MedianiGray/tools-panel/archive/refs/heads/main.zip">下载 ZIP 源码</a>
       <a class="btn line" href="https://github.com/MedianiGray/tools-panel" target="_blank" rel="noopener">看源码</a>
     </div>
     <div class="meta">
@@ -329,11 +330,11 @@
     <div class="steps">
       <div class="step">
         <h3>拿下来</h3>
-        <p>下载 ZIP 解压到任意目录（例如 <code>D:\Tools\panel</code>），或者直接 <code>git clone</code>。</p>
+        <p>下载 <code>工具面板.exe</code> 放到任意目录双击即可；要改代码就下载 ZIP 或 <code>git clone</code>，跑 <code>build\build.ps1</code> 自己出包。</p>
       </div>
       <div class="step">
         <h3>跑起来</h3>
-        <p>双击 <code>launch.vbs</code>，不弹黑框。<code>panel.ps1</code> 首次运行会在同目录生成 <code>config.json</code>。</p>
+        <p>双击 exe，不弹黑框。首次运行会在 exe 旁边生成 <code>config.json</code>；脚本版则双击 <code>launch.vbs</code>。</p>
       </div>
       <div class="step">
         <h3>放工具</h3>
@@ -342,7 +343,7 @@
     </div>
 
     <p class="sub" style="margin-top:22px">
-      想随时调出来：给 <code>launch.vbs</code> 建个桌面快捷方式（图标可以用 <code>shell32.dll,13</code>），
+      想随时调出来：给 exe 建个桌面快捷方式（图标是自带的），
       再把 <code>toolsRoot</code> 改成你实际的工具目录即可。
     </p>
   </section>
@@ -369,8 +370,8 @@
     <h2>几个常被问到的地方</h2>
 
     <details open>
-      <summary>为什么是 PowerShell + WPF，而不是打包成 exe？</summary>
-      <p>不装运行时、不签名、不落服务，一个脚本文件就是全部；关掉窗口进程即退出，不占内存。代价是首次启动要把 WPF 拉起来，约 1 秒上下。</p>
+      <summary>为什么是 PowerShell + WPF，而不是别的语言？</summary>
+      <p>面板本身就是几万个 WPF 对象，用 C# 重写收益不大，反而要多一套构建链。所以保留 PowerShell 写界面，另配一个 95 KB 的 C# 外壳把脚本内嵌成单文件 exe：双击即用、带图标、配置就在旁边。要改代码仍可直接跑 <code>panel.ps1</code>，两种形态同一份脚本。</p>
     </details>
     <details>
       <summary>保存之后为什么窗口闪一下？</summary>

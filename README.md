@@ -5,6 +5,7 @@
 用 Windows 自带的 PowerShell 和 WPF 写成，不需要安装运行时、不需要管理员权限、不写注册表、不驻留后台。
 
 **产品介绍页**：<https://medianigray.github.io/tools-panel/>
+**直接下载**：[工具面板.exe（单文件，约 95 KB）](https://github.com/MedianiGray/tools-panel/releases/latest)
 
 ![screenshot](screenshots/panel.png)
 
@@ -134,9 +135,29 @@ Tools\
 
 ### 3. 启动
 
-双击 `launch.vbs`（无控制台窗口）。
+两种形态，行为完全一致：
+
+**A. exe 版（推荐）**
+
+下载 `工具面板.exe`，放到任意目录，双击即用。`config.json` 会自动生成在 exe 旁边，之后就在那儿编辑。
+
+exe 里内嵌了完整脚本：首次启动把它解到 `%LOCALAPPDATA%\ToolsPanel\runtime\panel.ps1`，脚本有改动才重写。配置、日志都留在 exe 旁边，不散落到别处。
+
+> 已装 .NET Framework 4.x 的 Windows 10/11 都能直接跑，不需要额外运行时。想放到桌面就右键 exe → 发送到 → 桌面快捷方式，图标是自带的，不用另找。
+
+**B. 脚本版（改代码时用）**
+
+双击 `launch.vbs`（无控制台窗口）。改 `panel.ps1` 存盘即生效，不用重新编译。
 
 想放到桌面：右键 `launch.vbs` → 发送到 → 桌面快捷方式，再改个图标即可。
+
+### 4. 自己重新打包 exe
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File build\build.ps1
+```
+
+产物在 `dist\工具面板.exe`。脚本会先用 System.Drawing 现场画一枚多尺寸 ico（16/24/32/48/64/128/256），再调系统自带的 `csc.exe` 把 `build\Launcher.cs` 和 `panel.ps1`（作为内嵌资源）编译成单个 exe。不需要联网、不需要装 ps2exe。
 
 ---
 
@@ -223,9 +244,17 @@ Tools\
 ## 实现
 
 ```
-panel.ps1    XAML 模板 + 逐项替换主题色 + 用代码动态生成分组与磁贴
-launch.vbs   wscript 拉起 powershell，隐藏窗口，脚本结束进程即退出
+panel.ps1        XAML 模板 + 逐项替换主题色 + 用代码动态生成分组与磁贴
+launch.vbs       wscript 拉起 powershell，隐藏窗口，脚本结束进程即退出
+build\Launcher.cs exe 外壳：解出内嵌脚本、把配置目录指到 exe 旁边、拉起 PowerShell
+build\build.ps1  画图标 + 调 csc 编译，一条命令出 dist\工具面板.exe
 ```
+
+exe 版怎么工作：
+
+- `panel.ps1` 以资源形式编进 exe，运行时按字节比对写进 `%LOCALAPPDATA%\ToolsPanel\runtime`，内容一样就不写盘
+- 拉起子进程前设两个环境变量：`TOOLSPANEL_HOME`（配置所在目录＝exe 目录）、`TOOLSPANEL_EXE`（自己），脚本据此把 `config.json`/`panel.log` 放到 exe 旁边，并且「保存并应用」后的自重启直接再拉起 exe，不再拐弯找 `launch.vbs`
+- 不设这两个变量时脚本行为与原来一模一样，所以同一份 `panel.ps1` 两种形态通用
 
 几个关键点：
 
@@ -267,6 +296,8 @@ launch.vbs   wscript 拉起 powershell，隐藏窗口，脚本结束进程即退
 - 保存并应用会重启面板，旧窗口与新进程有一瞬间并存
 - 自定义页没有撤销栈：改坏了只能「取消」丢草稿，或者用 `config.json.bak` 回退
 - 工具根目录不可写时（比如放在只读盘上）保存会失败，并逐条列出哪几处没做成
+- exe 未做代码签名：从网上下载后首次运行，SmartScreen 可能拦一次，选「更多信息 → 仍要运行」
+- exe 版里脚本是内嵌的，改了 `panel.ps1` 必须重跑 `build\build.ps1` 才进包；只是改 `config.json` 不用重编
 
 ## License
 

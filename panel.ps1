@@ -20,8 +20,11 @@ Add-Type -AssemblyName PresentationFramework,PresentationCore,WindowsBase,System
 $ErrorActionPreference = 'Stop'
 
 $here = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Definition }
-$cfgPath = Join-Path $here 'config.json'
-$script:version = '1.1.0'
+# 打包成 exe 后脚本被解到临时运行目录，配置必须留在 exe 旁边：
+# 设了 TOOLSPANEL_HOME 就以它为准；直接跑脚本时该变量为空，行为与原来一致。
+$configRoot = if ($env:TOOLSPANEL_HOME) { $env:TOOLSPANEL_HOME } else { $here }
+$cfgPath = Join-Path $configRoot 'config.json'
+$script:version = '1.2.0'
 # 保存后自动重启时置 true，避免关窗回调把「正在退出」误当成用户拖过窗口
 $script:restarting = $false
 
@@ -89,7 +92,7 @@ try {
 
 # ---------------------------------------------------------------- 诊断日志
 # 设置环境变量 TP_DEBUG=1 后运行，会在同目录生成 panel.log，记录各阶段耗时。
-$script:logPath = Join-Path $here 'panel.log'
+$script:logPath = Join-Path $configRoot 'panel.log'
 $script:sw = [Diagnostics.Stopwatch]::StartNew()
 function Write-Trace([string]$msg) {
     if ($env:TP_DEBUG) {
@@ -1544,7 +1547,9 @@ $script:SaveAll = {
     $script:restarting = $true
     try {
         $vbs = Join-Path $here 'launch.vbs'
-        if (Test-Path -LiteralPath $vbs) {
+        if ($env:TOOLSPANEL_EXE) {
+            Start-Process -FilePath $env:TOOLSPANEL_EXE | Out-Null
+        } elseif (Test-Path -LiteralPath $vbs) {
             Start-Process -FilePath 'wscript.exe' -ArgumentList ('"' + $vbs + '"') | Out-Null
         } else {
             Start-Process -FilePath 'powershell.exe' -ArgumentList @(

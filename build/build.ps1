@@ -94,11 +94,13 @@ if (-not (Test-Path $csc)) { $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framewo
 if (-not (Test-Path $csc)) { throw 'csc.exe 未找到（需要 .NET Framework 4.x）' }
 
 $args = @(
-    '/nologo', '/target:winexe', '/platform:anycpu', '/optimize+',
+    '/nologo', '/target:winexe', '/platform:anycpu', '/optimize+', '/codepage:65001',
     ('/out:' + $exe),
     ('/win32icon:' + $ico),
     ('/resource:' + $script + ',panel.ps1'),
     ('/reference:System.dll'),
+    ('/reference:System.Drawing.dll'),
+    ('/reference:System.Windows.Forms.dll'),
     (Join-Path $build 'Launcher.cs')
 )
 $out = & $csc $args 2>&1

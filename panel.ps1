@@ -24,7 +24,7 @@ $here = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvoca
 # 设了 TOOLSPANEL_HOME 就以它为准；直接跑脚本时该变量为空，行为与原来一致。
 $configRoot = if ($env:TOOLSPANEL_HOME) { $env:TOOLSPANEL_HOME } else { $here }
 $cfgPath = Join-Path $configRoot 'config.json'
-$script:version = '1.2.0'
+$script:version = '1.3.0'
 # 保存后自动重启时置 true，避免关窗回调把「正在退出」误当成用户拖过窗口
 $script:restarting = $false
 
@@ -562,6 +562,8 @@ $bdAccent    = New-Brush $theme.accent
 
 $script:allTiles  = New-Object System.Collections.ArrayList
 $script:groups    = New-Object System.Collections.ArrayList
+# 待补图标的队列：窗口显示之后逐批提取，避免首帧等图标
+$script:iconQueue = New-Object System.Collections.ArrayList
 $script:focusTile = $null
 $script:firstWrap = $null
 $total = 0
@@ -789,18 +791,24 @@ foreach ($sec in $sections) {
         $inner.VerticalAlignment = 'Center'
         $inner.HorizontalAlignment = 'Center'
 
+        # 图标不再同步取：37 个快捷方式 extract 一遍要 700ms 以上，那段时间窗口是空的。
+        # 先摆同尺寸占位块，窗口出来以后由 Pump-Icons 逐批补图。
+        $iconHost = New-Object System.Windows.Controls.Grid
+        $iconHost.Width = $tileCfg.icon
+        $iconHost.Height = $tileCfg.icon
+        $iconHost.Margin = '0,0,0,6'
+        $ph = New-Object System.Windows.Controls.Border
+        $ph.CornerRadius = '7'
+        $ph.Background = New-Brush '#23232D'
+        $ph.Opacity = 0.55
+        $iconHost.Children.Add($ph) | Out-Null
         $img = New-Object System.Windows.Controls.Image
-        $img.Width = $tileCfg.icon
-        $img.Height = $tileCfg.icon
-        $img.Margin = '0,0,0,6'
+        $img.Stretch = 'Uniform'
+        $img.Visibility = 'Collapsed'
         [System.Windows.Media.RenderOptions]::SetBitmapScalingMode($img, [System.Windows.Media.BitmapScalingMode]::HighQuality)
-        $src = Get-TileIcon $f.FullName
-        if ($src) {
-            $img.Source = $src
-        } else {
-            $img.Width = 0; $img.Height = 0; $img.Margin = '0,0,0,2'
-        }
-        $inner.Children.Add($img) | Out-Null
+        $iconHost.Children.Add($img) | Out-Null
+        $inner.Children.Add($iconHost) | Out-Null
+        [void]$script:iconQueue.Add([pscustomobject]@{ Img = $img; Ph = $ph; Path = $f.FullName })
 
         $lb = New-Object System.Windows.Controls.TextBlock
         $lb.Text = $name
@@ -1165,6 +1173,35 @@ function Refresh-GroupList {
             if ($script:draftGroups[$i].Name -eq $script:currentGroup) { $idx = $i; break }
         }
         if ($idx -ge 0) { $groupList.SelectedIndex = $idx }
+    }
+}
+
+function Pump-Icons([int]$batch = 3) {
+    # 每批只取 3 个，取完让出线程，界面始终可交互
+    for ($i = 0; $i -lt $batch -and $script:iconQueue.Count -gt 0; $i++) {
+        $it = $script:iconQueue[0]
+        $script:iconQueue.RemoveAt(0)
+        try {
+            $src = Get-TileIcon $it.Path
+            if ($src) {
+                $it.Img.Source = $src
+                $it.Img.Opacity = 0.0
+                $it.Img.Visibility = 'Visible'
+                $it.Ph.Visibility = 'Collapsed'
+                # 160ms 淡入，让图标是“长出来”的，而不是一格格蹦出来
+                $an = New-Object System.Windows.Media.Animation.DoubleAnimation(0.0, 1.0, [System.TimeSpan]::FromMilliseconds(160))
+                $it.Img.BeginAnimation([System.Windows.Controls.Image]::OpacityProperty, $an)
+            } else {
+                # 取不到图标就留一块淡色占位，比整格塌陷整齐
+                $it.Ph.Opacity = 0.22
+            }
+        } catch { }
+    }
+    if ($script:iconQueue.Count -gt 0) {
+        $win.Dispatcher.BeginInvoke([Action]{ Pump-Icons 3 },
+            [System.Windows.Threading.DispatcherPriority]::Background) | Out-Null
+    } else {
+        Write-Trace ("icons done hit={0} miss={1}" -f $script:iconHits, $script:iconMiss)
     }
 }
 
@@ -1745,6 +1782,16 @@ $win.Add_Closed({
 })
 
 $win.Add_ContentRendered({
+    # 首帧已经画出来了：通知 exe 把启动动画收掉，然后开始补图标
+    try {
+        $evName = if ($env:TOOLSPANEL_READY) { $env:TOOLSPANEL_READY } else { 'Local\ToolsPanelReady' }
+        $ev = [System.Threading.EventWaitHandle]::OpenExisting($evName)
+        [void]$ev.Set()
+        $ev.Dispose()
+    } catch { }
+    $win.Dispatcher.BeginInvoke([Action]{ Pump-Icons 3 },
+        [System.Windows.Threading.DispatcherPriority]::Background) | Out-Null
+    Write-Trace 'content rendered'
     $search.Focus() | Out-Null
     $win.Activate() | Out-Null
     # 从快捷方式 / wscript 等后台方式启动时，Windows 的前台锁定会挡住 Activate()，

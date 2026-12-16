@@ -5,7 +5,7 @@
 用 Windows 自带的 PowerShell 和 WPF 写成，不需要安装运行时、不需要管理员权限、不写注册表、不驻留后台。
 
 **产品介绍页**：<https://medianigray.github.io/tools-panel/>
-**直接下载**：[ToolsPanel.exe（单文件，约 95 KB）](https://github.com/MedianiGray/tools-panel/releases/latest)
+**直接下载**：[ToolsPanel.exe（单文件，约 104 KB）](https://github.com/MedianiGray/tools-panel/releases/latest)
 
 ![screenshot](screenshots/panel.png)
 
@@ -43,6 +43,7 @@
 | **单击启动** | 不用双击；标题栏可拖动 |
 | **自适应屏幕** | 窗口尺寸按工作区比例收敛，高分屏不会溢出 |
 | **配置出错会说话** | `config.json` 写坏了不再静默退出，会弹窗指出错误和文件位置 |
+| **点亮即有反应** | 双击后 0.3 秒内先出一张带跑马灯的启动卡，窗口画好才收；面板图标改成界面先出、图标随后逐格淡入，不等 37 个图标全部提取 |
 
 ---
 

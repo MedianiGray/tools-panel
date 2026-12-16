@@ -209,14 +209,14 @@
 <main class="wrap">
 
   <section class="hero" style="padding-top:78px">
-    <span class="eyebrow"><b>v1.2.0</b> · 单文件 exe · PowerShell 5.1 + WPF · 不装任何东西</span>
+    <span class="eyebrow"><b>v1.3.0</b> · 单文件 exe · PowerShell 5.1 + WPF · 不装任何东西</span>
     <h1>桌面上的工具，<br><span>一个面板就够。</span></h1>
     <p class="lede">
       把快捷方式丢进文件夹，面板自动认组分色；敲几个字或按方向键就开工具。
       分组、改名、排序、配色、磁贴大小，全在面板里改，不用碰配置文件。
     </p>
     <div class="cta">
-      <a class="btn primary" href="https://github.com/MedianiGray/tools-panel/releases/latest">下载 exe（单文件 · 95 KB）</a>
+      <a class="btn primary" href="https://github.com/MedianiGray/tools-panel/releases/latest">下载 exe（单文件 · 104 KB）</a>
       <a class="btn line" href="https://github.com/MedianiGray/tools-panel/archive/refs/heads/main.zip">下载 ZIP 源码</a>
       <a class="btn line" href="https://github.com/MedianiGray/tools-panel" target="_blank" rel="noopener">看源码</a>
     </div>
@@ -371,15 +371,19 @@
 
     <details open>
       <summary>为什么是 PowerShell + WPF，而不是别的语言？</summary>
-      <p>面板本身就是几万个 WPF 对象，用 C# 重写收益不大，反而要多一套构建链。所以保留 PowerShell 写界面，另配一个 95 KB 的 C# 外壳把脚本内嵌成单文件 exe：双击即用、带图标、配置就在旁边。要改代码仍可直接跑 <code>panel.ps1</code>，两种形态同一份脚本。</p>
+      <p>面板本身就是几万个 WPF 对象，用 C# 重写收益不大，反而要多一套构建链。所以保留 PowerShell 写界面，另配一个 104 KB 的 C# 外壳把脚本内嵌成单文件 exe：双击即用、带图标、配置就在旁边。要改代码仍可直接跑 <code>panel.ps1</code>，两种形态同一份脚本。</p>
     </details>
     <details>
       <summary>保存之后为什么窗口闪一下？</summary>
       <p>保存会写配置并重启自己，让新分组、新主题立即生效。旧进程和新进程会有几百毫秒重叠，属已知行为。</p>
     </details>
     <details>
+      <summary>双击之后先出现一个小窗口，是卡了吗？</summary>
+      <p>那是启动动画。PowerShell 解释器 + WPF 从冷启动到能画第一帧大约 1.3 秒，这期间如果什么都不显示，看起来就像没点开。所以 exe 外壳会在 0.3 秒内先画一个带进度动画的小卡片，等面板真正显示出来再收掉；面板里的图标也改成界面先出、图标随后逐格淡入，不再等 37 个图标全部提取完才开窗。</p>
+    </details>
+    <details>
       <summary>换了快捷方式图标，面板还显示旧图标？</summary>
-      <p>图标按「路径 + 修改时间」缓存。改完图标跑一次 <code>powershell -File panel.ps1 -ClearCache</code> 即可。</p>
+      <p>图标按文件路径缓存，位置没变就不会自动刷新。改完图标跑一次 <code>powershell -File panel.ps1 -ClearCache</code> 即可。</p>
     </details>
     <details>
       <summary>改坏了配置怎么回滚？</summary>

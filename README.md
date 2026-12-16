@@ -9,6 +9,10 @@
 
 ![screenshot](screenshots/panel.png)
 
+双击后的第一帧（0.3 秒内出现，面板画好自动收起）：
+
+![splash](screenshots/splash.png)
+
 ---
 
 ## 为什么会有这个东西

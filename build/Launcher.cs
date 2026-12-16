@@ -15,8 +15,8 @@ using System.Windows.Forms;
 [assembly: AssemblyDescription("零常驻的磁贴式工具启动器")]
 [assembly: AssemblyCompany("MedianiGray")]
 [assembly: AssemblyCopyright("MIT (c) 2026 MedianiGray")]
-[assembly: AssemblyVersion("1.3.0.0")]
-[assembly: AssemblyFileVersion("1.3.0.0")]
+[assembly: AssemblyVersion("1.4.0.0")]
+[assembly: AssemblyFileVersion("1.4.0.0")]
 
 internal static class Launcher
 {
@@ -221,7 +221,24 @@ internal sealed class SplashForm : Form
         _closing = true;
         Launcher.Log("splash closing at " + (Environment.TickCount - _started) + "ms");
         try { _timer.Stop(); } catch { }
-        try { Close(); } catch { }
+        // 直接 Close 会"啪"一下消失；200ms 淡出更顺，也盖住面板最后一帧的抖动
+        System.Windows.Forms.Timer fade = new System.Windows.Forms.Timer();
+        fade.Interval = 16;
+        int t0 = Environment.TickCount;
+        fade.Tick += (s, e) =>
+        {
+            double p = (Environment.TickCount - t0) / 200.0;
+            if (p >= 1.0)
+            {
+                fade.Stop();
+                fade.Dispose();
+                try { Close(); } catch { }
+                return;
+            }
+            try { Opacity = 1.0 - p; } catch { }
+        };
+        try { fade.Start(); }
+        catch { try { Close(); } catch { } }
     }
 
     protected override void OnShown(EventArgs e)

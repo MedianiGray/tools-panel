@@ -24,7 +24,7 @@ $here = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvoca
 # 设了 TOOLSPANEL_HOME 就以它为准；直接跑脚本时该变量为空，行为与原来一致。
 $configRoot = if ($env:TOOLSPANEL_HOME) { $env:TOOLSPANEL_HOME } else { $here }
 $cfgPath = Join-Path $configRoot 'config.json'
-$script:version = '1.3.0'
+$script:version = '1.4.0'
 # 保存后自动重启时置 true，避免关窗回调把「正在退出」误当成用户拖过窗口
 $script:restarting = $false
 
@@ -383,7 +383,45 @@ $xamlTemplate = @'
     </Style>
     </Window.Resources>
 
-  <Border CornerRadius="@@R@@" Background="@@BG@@" BorderBrush="@@BD@@" BorderThickness="1">
+  <Grid x:Name="Root" ClipToBounds="True">
+    <!-- 收起态：顶部居中的胶囊。面板内容整块 Collapsed，不参与布局，首帧只画这一条。 -->
+    <Border x:Name="IslandBar" Width="@@IW@@" Height="@@IH@@" CornerRadius="@@IR@@"
+            Background="@@BG@@" BorderBrush="@@BD@@" BorderThickness="1"
+            HorizontalAlignment="Center" VerticalAlignment="Top" Cursor="Hand"
+            ToolTip="单击展开 · 右键更多">
+      <Grid Margin="14,0,12,0">
+        <Grid.ColumnDefinitions>
+          <ColumnDefinition Width="Auto"/>
+          <ColumnDefinition Width="Auto"/>
+          <ColumnDefinition Width="*"/>
+          <ColumnDefinition Width="Auto"/>
+        </Grid.ColumnDefinitions>
+        <Grid Grid.Column="0" Width="18" Height="18" VerticalAlignment="Center">
+          <Grid.RowDefinitions>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="*"/>
+          </Grid.RowDefinitions>
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="*"/>
+            <ColumnDefinition Width="*"/>
+          </Grid.ColumnDefinitions>
+          <Border Grid.Row="0" Grid.Column="0" Background="@@G1@@" CornerRadius="1.5" Margin="0,0,2,2"/>
+          <Border Grid.Row="0" Grid.Column="1" Background="@@G2@@" CornerRadius="1.5" Margin="0,0,0,2"/>
+          <Border Grid.Row="1" Grid.Column="0" Background="@@G3@@" CornerRadius="1.5" Margin="0,2,2,0"/>
+          <Border Grid.Row="1" Grid.Column="1" Background="@@G4@@" CornerRadius="1.5" Margin="0,2,0,0"/>
+        </Grid>
+        <TextBlock Grid.Column="1" Text="@@TITLE@@" FontFamily="Microsoft YaHei UI" FontSize="13"
+                   FontWeight="SemiBold" Foreground="@@FG@@" Margin="9,0,0,0" VerticalAlignment="Center"/>
+        <TextBlock x:Name="IslandCount" Grid.Column="2" FontFamily="Microsoft YaHei UI" FontSize="11"
+                   Foreground="@@MUTED@@" Margin="9,1,0,0" VerticalAlignment="Center"/>
+        <TextBlock x:Name="IslandHint" Grid.Column="3" Text="展开 ⌄" FontFamily="Microsoft YaHei UI" FontSize="11"
+                   Foreground="@@FAINT@@" VerticalAlignment="Center"/>
+      </Grid>
+    </Border>
+
+    <Border x:Name="PanelBox" Width="@@PW@@" Height="@@PH@@" CornerRadius="@@R@@"
+            Background="@@BG@@" BorderBrush="@@BD@@" BorderThickness="1"
+            HorizontalAlignment="Center" VerticalAlignment="Top" Visibility="Collapsed">
     <Grid>
       <Grid.RowDefinitions>
         <RowDefinition Height="Auto"/>
@@ -496,14 +534,43 @@ $xamlTemplate = @'
       <TextBlock Grid.Row="2" Text="@@FOOT@@" FontFamily="Microsoft YaHei UI"
                  FontSize="10.5" Foreground="@@FAINT@@" Margin="28,8,0,14"/>
     </Grid>
-  </Border>
+    </Border>
+  </Grid>
 </Window>
 '@
 
+# 灵动岛的两种形态：收起态是屏幕顶部一条胶囊，展开态才是完整面板。
+# 尺寸必须先算好——XAML 里两个视图各自写死宽高，窗口变宽时面板保持原大，由窗口边界裁剪，
+# 这样动画只动窗口，面板内容不会被挤压重排（重排才是卡顿的来源）。
+$wa = [System.Windows.SystemParameters]::WorkArea
+$panelW = [Math]::Min([double]$winCfg.width,  $wa.Width  * [double]$winCfg.maxScreenRatio)
+$panelH = [Math]::Min([double]$winCfg.height, $wa.Height * [double]$winCfg.maxScreenRatio)
+$islandW = 320.0
+$islandH = 48.0
+$islandR = 24.0
+# 两态都贴屏幕顶部居中；展开时只向下长、向两侧撑开，顶部不动
+$islandLeft = [Math]::Round($wa.Left + ($wa.Width - $islandW) / 2)
+$islandTop  = [Math]::Round($wa.Top + 10)
+$panelLeft  = [Math]::Round($wa.Left + ($wa.Width - $panelW) / 2)
+$panelTop   = $islandTop
+
+# 胶囊左侧那个 2×2 点阵取各分组配色，一眼能认出是自己那套
+$groupColors = @($cfg.groups | ForEach-Object { [string]$_.color })
+while ($groupColors.Count -lt 4) { $groupColors += [string]$theme.accent }
+
 $xaml = $xamlTemplate
 $map = [ordered]@{
-    '@@W@@'     = [string]$winCfg.width
-    '@@H@@'     = [string]$winCfg.height
+    '@@W@@'     = [string]$islandW
+    '@@H@@'     = [string]$islandH
+    '@@PW@@'    = [string]$panelW
+    '@@PH@@'    = [string]$panelH
+    '@@IW@@'    = [string]$islandW
+    '@@IH@@'    = [string]$islandH
+    '@@IR@@'    = [string]$islandR
+    '@@G1@@'    = $groupColors[0]
+    '@@G2@@'    = $groupColors[1]
+    '@@G3@@'    = $groupColors[2]
+    '@@G4@@'    = $groupColors[3]
     '@@R@@'     = [string]$winCfg.cornerRadius
     '@@TITLE@@' = [string]$cfg.title
     '@@BG@@'    = $theme.background
@@ -522,6 +589,11 @@ $map = [ordered]@{
 foreach ($k in $map.Keys) { $xaml = $xaml.Replace($k, $map[$k]) }
 
 $win    = [Windows.Markup.XamlReader]::Parse($xaml)
+$rootGrid  = $win.FindName('Root')
+$island    = $win.FindName('IslandBar')
+$panelBox  = $win.FindName('PanelBox')
+$islandCount = $win.FindName('IslandCount')
+$islandHint  = $win.FindName('IslandHint')
 $body   = $win.FindName('Body')
 $search = $win.FindName('Search')
 $hint   = $win.FindName('Hint')
@@ -655,6 +727,7 @@ $orderMap = @{}
 if ($cfg.order) { foreach ($p in $cfg.order.PSObject.Properties) { $orderMap[$p.Name] = @($p.Value | ForEach-Object { [string]$_ }) } }
 
 $groupDirs = @()
+Write-Trace ("toolsRoot={0} exists={1}" -f $root, (Test-Path -LiteralPath $root))
 if (Test-Path -LiteralPath $root) {
     $allDirs = @(Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue | Sort-Object Name)
     foreach ($n in $configured) {
@@ -692,6 +765,7 @@ function Sort-GroupFiles($files, $ord) {
 }
 
 $sections = New-Object System.Collections.ArrayList
+Write-Trace ("scan: dirs={0} fileMap={1}" -f $groupDirs.Count, $fileMap.Count)
 foreach ($dir in $groupDirs) {
     $files = @()
     if ($fileMap.ContainsKey($dir.FullName)) { $files = @($fileMap[$dir.FullName] | Sort-Object Name) }
@@ -718,7 +792,9 @@ if ($looseFiles.Count -gt 0) {
     })
 }
 
-foreach ($sec in $sections) {
+# 一组磁贴的构建。拆成函数是为了分批建：37 个磁贴一次性建完要 1.5s 以上，
+# 那段时间窗口是空白的，所以前两组同步建（撑住首屏），剩下的等窗口出来再补。
+function Add-ToolGroup($sec) {
     $files = @($sec.Files)
     $gname = $sec.Name
     $color = $sec.Color
@@ -835,7 +911,7 @@ foreach ($sec in $sections) {
         $entry = [pscustomobject]@{ Tile = $tile; Name = "$rawName $name" }
         [void]$script:allTiles.Add($entry)
         [void]$ginfo.Tiles.Add($entry)
-        $total++
+        $script:total++
     }
 
     $gsp.Children.Add($wrap) | Out-Null
@@ -844,7 +920,35 @@ foreach ($sec in $sections) {
     Write-Trace ("group {0}: {1} items" -f $gname, $files.Count)
 }
 
-$countText.Text = [string]$total
+$script:total = 0
+$script:groupQueue = New-Object System.Collections.ArrayList
+$builtGroups = 0
+# 前两组同步建，剩下的排队
+foreach ($sec in $sections) {
+    if ($builtGroups -lt 2) { Add-ToolGroup $sec }
+    else { [void]$script:groupQueue.Add($sec) }
+    $builtGroups++
+}
+
+function Update-Counts {
+    $countText.Text = [string]$script:total
+    # 胶囊上跟着显示总数，收起时也知道手里有多少东西
+    $islandCount.Text = if ($script:total -gt 0) { '· ' + $script:total + ' 个工具' } else { '' }
+}
+Update-Counts
+
+function Pump-Groups {
+    if ($script:groupQueue.Count -gt 0) {
+        $sec = $script:groupQueue[0]
+        $script:groupQueue.RemoveAt(0)
+        Add-ToolGroup $sec
+        Update-Counts
+    }
+    if ($script:groupQueue.Count -gt 0) {
+        $win.Dispatcher.BeginInvoke([Action]{ Pump-Groups },
+            [System.Windows.Threading.DispatcherPriority]::Background) | Out-Null
+    }
+}
 
 # ---------------------------------------------------------------- 自定义页
 # 设计取舍：不引入第二个窗口，直接在同一个面板里切换视图。
@@ -1674,9 +1778,10 @@ $search.Add_TextChanged({
     $script:focusIdx = -1
 })
 
-$header.Add_MouseLeftButtonDown({ param($s, $e) $win.DragMove() })
-$closeBtn.Add_MouseLeftButtonUp({ $win.Close() })
-$closeBtn.Add_MouseEnter({ $closeBtn.Background = New-Brush $theme.danger; $closeGlyph.Foreground = New-Brush '#FFFFFF' })
+# 灵动岛固定贴顶部居中，拖拽会破坏定位、也会和展开动画打架，所以不再支持拖动。
+# 右上角那个 × 现在是「收回胶囊」，不是退出；真退出走胶囊右键。
+$closeBtn.Add_MouseLeftButtonUp({ Collapse-Panel })
+$closeBtn.Add_MouseEnter({ $closeBtn.Background = New-Brush $theme.cardHover; $closeGlyph.Foreground = New-Brush $theme.text })
 $closeBtn.Add_MouseLeave({ $closeBtn.Background = New-Brush '#00FFFFFF'; $closeGlyph.Foreground = New-Brush $theme.muted })
 
 $win.Add_PreviewKeyDown({
@@ -1700,7 +1805,7 @@ $win.Add_PreviewKeyDown({
             # 自定义页里 Esc 只退出编辑，不关窗口
             if ($script:editing) { Exit-Edit }
             elseif ($search.Text.Length -gt 0) { $search.Text = '' }
-            else { $win.Close() }
+            else { Collapse-Panel }
             $e.Handled = $true
         }
         'Down' {
@@ -1739,71 +1844,25 @@ $win.Add_PreviewKeyDown({
     }
 })
 
-# ---------------------------------------------------------------- 尺寸与位置
+# ---------------------------------------------------------------- 灵动岛：两态与补间动画
 
-$wa = [System.Windows.SystemParameters]::WorkArea
-$win.Height = [Math]::Min($win.Height, $wa.Height * $winCfg.maxScreenRatio)
-$win.Width  = [Math]::Min($win.Width,  $wa.Width  * $winCfg.maxScreenRatio)
+$win.Left   = $islandLeft
+$win.Top    = $islandTop
+$win.Width  = $islandW
+$win.Height = $islandH
+$win.Topmost = $true
 
-# 记住上次拖到的位置；但换过分辨率或显示器后旧坐标可能已经在屏幕外，那种情况回中
-$savedLeft = $winCfg.left
-$savedTop  = $winCfg.top
-$posOk = $false
-if ($null -ne $savedLeft -and $null -ne $savedTop) {
-    $l = [double]$savedLeft; $t = [double]$savedTop
-    if ($l -gt $wa.Left - 40 -and $t -gt $wa.Top - 40 -and
-        $l -lt ($wa.Left + $wa.Width - 120) -and $t -lt ($wa.Top + $wa.Height - 80)) { $posOk = $true }
-}
-if ($posOk) {
-    $win.Left = [double]$savedLeft
-    $win.Top  = [double]$savedTop
-} else {
-    $win.Left = $wa.Left + ($wa.Width  - $win.Width)  / 2
-    $win.Top  = $wa.Top  + ($wa.Height - $win.Height) / 2
+$script:expanded  = $false
+$script:animating = $false
+
+function New-Ease {
+    $e = New-Object System.Windows.Media.Animation.CubicEase
+    $e.EasingMode = [System.Windows.Media.Animation.EasingMode]::EaseOut
+    return $e
 }
 
-# 关窗时把最终位置写回配置，下次原地打开
-$win.Add_Closed({
-    try {
-        if ($script:restarting) { return }
-        $c = [IO.File]::ReadAllText($cfgPath, [Text.Encoding]::UTF8) | ConvertFrom-Json
-        if (-not $c.window) { return }
-        $c.window | Add-Member -NotePropertyName left -NotePropertyValue ([Math]::Round($win.Left, 1)) -Force
-        $c.window | Add-Member -NotePropertyName top  -NotePropertyValue ([Math]::Round($win.Top, 1))  -Force
-        [IO.File]::WriteAllText($cfgPath, ($c | ConvertTo-Json -Depth 10), (New-Object Text.UTF8Encoding $false))
-    } catch {
-        # 关窗写位置失败不该影响退出，但要留个痕，方便排查
-        try {
-            $d = Join-Path $env:TEMP 'tools-panel'
-            if (-not (Test-Path $d)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
-            [IO.File]::WriteAllText((Join-Path $d 'close-error.txt'), $_.Exception.ToString(), (New-Object Text.UTF8Encoding $false))
-        } catch { }
-    }
-})
-
-$win.Add_ContentRendered({
-    # 首帧已经画出来了：通知 exe 把启动动画收掉，然后开始补图标
-    try {
-        $evName = if ($env:TOOLSPANEL_READY) { $env:TOOLSPANEL_READY } else { 'Local\ToolsPanelReady' }
-        $ev = [System.Threading.EventWaitHandle]::OpenExisting($evName)
-        [void]$ev.Set()
-        $ev.Dispose()
-    } catch { }
-    $win.Dispatcher.BeginInvoke([Action]{ Pump-Icons 3 },
-        [System.Windows.Threading.DispatcherPriority]::Background) | Out-Null
-    Write-Trace 'content rendered'
-    $search.Focus() | Out-Null
-    $win.Activate() | Out-Null
-    # 从快捷方式 / wscript 等后台方式启动时，Windows 的前台锁定会挡住 Activate()，
-    # 窗口会开在其它窗口下面，看起来像"点了没反应"。
-    # 作为启动器常驻置顶：否则别的程序一弹窗就把面板压住，用户以为面板消失了。
-    $win.Topmost = $true
-    # 渲染后才知道每行能放几个，方向键换行要用这个数
-    if ($script:firstWrap -and $script:firstWrap.ActualWidth -gt 0) {
-        $slot = [double]$tileCfg.width + 8
-        $script:cols = [Math]::Max(1, [int][Math]::Floor(($script:firstWrap.ActualWidth - 2) / $slot))
-    }
-    # 把窗口的实际位置尺寸记到临时目录，方便外部脚本对准（截图、自动化都用它）
+# 把窗口的实际位置尺寸记到临时目录，方便外部脚本对准（截图、自动化都用它）
+function Write-WindowPos {
     try {
         $dpi = [System.Windows.Media.VisualTreeHelper]::GetDpi($win)
         $dir = Join-Path $env:TEMP 'tools-panel'
@@ -1811,6 +1870,243 @@ $win.Add_ContentRendered({
         Set-Content -Path (Join-Path $dir 'window.txt') -Value ("{0},{1},{2},{3},{4},{5},{6}" -f `
             $win.Left, $win.Top, $win.ActualWidth, $win.ActualHeight, $dpi.DpiScaleX, $dpi.DpiScaleY, $pid) -Encoding ASCII
     } catch { }
+}
+
+# 窗口的宽、高、左、上一起补间。四个属性逐个显式调用：
+# 用 @(@(prop,val),...) 这种嵌套数组会被 PowerShell 摊平成一维，参数就错位了。
+function Set-WindowAnim([double]$w, [double]$h, [double]$l, [double]$t, [int]$ms) {
+    $ease = New-Ease
+    $dur  = [System.Windows.Duration]::new([TimeSpan]::FromMilliseconds($ms))
+    Animate-WindowProp ([System.Windows.FrameworkElement]::WidthProperty)  $w $dur $ease
+    Animate-WindowProp ([System.Windows.FrameworkElement]::HeightProperty) $h $dur $ease
+    Animate-WindowProp ([System.Windows.Window]::LeftProperty)  $l $dur $ease
+    Animate-WindowProp ([System.Windows.Window]::TopProperty)   $t $dur $ease
+}
+
+function Animate-WindowProp($prop, [double]$to, $dur, $ease) {
+    $a = New-Object System.Windows.Media.Animation.DoubleAnimation
+    $a.To = $to
+    $a.Duration = $dur
+    $a.EasingFunction = $ease
+    $win.BeginAnimation($prop, $a)
+}
+
+# 动画收尾：先把本地值落到目标，再摘掉动画，否则清动画会瞬间跳回旧值
+function Set-WindowFinal([double]$w, [double]$h, [double]$l, [double]$t) {
+    $win.Width = $w; $win.Height = $h; $win.Left = $l; $win.Top = $t
+    $win.BeginAnimation([System.Windows.FrameworkElement]::WidthProperty,  $null)
+    $win.BeginAnimation([System.Windows.FrameworkElement]::HeightProperty, $null)
+    $win.BeginAnimation([System.Windows.Window]::LeftProperty,  $null)
+    $win.BeginAnimation([System.Windows.Window]::TopProperty,   $null)
+}
+
+function Update-Cols {
+    if ($script:firstWrap -and $script:firstWrap.ActualWidth -gt 0) {
+        $slot = [double]$tileCfg.width + 8
+        $script:cols = [Math]::Max(1, [int][Math]::Floor(($script:firstWrap.ActualWidth - 2) / $slot))
+    }
+}
+
+$script:animTimer = New-Object System.Windows.Threading.DispatcherTimer
+# Tick 处理器只挂一次，要做什么放进 $script:animNext。
+# 每次 Add_Tick 都会再挂一个处理器（事件是累加的），展开收起来回几次就变成一串连环回调。
+$script:animNext  = $null
+$script:animTimer.Add_Tick({
+    $script:animTimer.Stop()
+    $fn = $script:animNext
+    $script:animNext = $null
+    if ($fn) { & $fn }
+})
+
+function Expand-Panel {
+    if ($script:expanded -or $script:animating) { return }
+    $script:animating = $true
+    $script:expanded  = $true
+    $island.Visibility   = 'Collapsed'
+    $panelBox.Visibility = 'Visible'
+    $panelBox.Opacity    = 0
+    Set-WindowAnim $panelW $panelH $panelLeft $panelTop 190
+    Write-Trace ("expand target {0}x{1} at {2},{3}" -f $panelW, $panelH, $panelLeft, $panelTop)
+    $fa = New-Object System.Windows.Media.Animation.DoubleAnimation
+    $fa.To = 1.0
+    $fa.BeginTime = [TimeSpan]::FromMilliseconds(45)
+    $fa.Duration  = [System.Windows.Duration]::new([TimeSpan]::FromMilliseconds(170))
+    $fa.EasingFunction = New-Ease
+    $panelBox.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $fa)
+    $script:animTimer.Stop()
+    $script:animTimer.Interval = [TimeSpan]::FromMilliseconds(215)
+    $script:animNext = {
+        $script:animating = $false
+        Set-WindowFinal $script:panelW $script:panelH $script:panelLeft $script:panelTop
+        $panelBox.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $null)
+        $panelBox.Opacity = 1
+        Update-Cols
+        $search.Focus() | Out-Null
+        Write-WindowPos
+        Write-Trace 'expanded'
+    }
+    $script:animTimer.Start()
+    Write-Trace 'expand start'
+}
+
+function Collapse-Panel {
+    if (-not $script:expanded -or $script:animating) { return }
+    $script:animating = $true
+    $script:expanded  = $false
+    $fa = New-Object System.Windows.Media.Animation.DoubleAnimation
+    $fa.To = 0.0
+    $fa.Duration = [System.Windows.Duration]::new([TimeSpan]::FromMilliseconds(110))
+    $fa.EasingFunction = New-Ease
+    $panelBox.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $fa)
+    Set-WindowAnim $islandW $islandH $islandLeft $islandTop 170
+    $script:animTimer.Stop()
+    $script:animTimer.Interval = [TimeSpan]::FromMilliseconds(195)
+    $script:animNext = {
+        $script:animating = $false
+        Set-WindowFinal $script:islandW $script:islandH $script:islandLeft $script:islandTop
+        $panelBox.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $null)
+        $panelBox.Opacity = 1
+        $panelBox.Visibility = 'Collapsed'
+        $island.Visibility   = 'Visible'
+        Write-WindowPos
+        Write-Trace 'collapsed'
+    }
+    $script:animTimer.Start()
+    Write-Trace 'collapse start'
+}
+
+function Toggle-Panel {
+    if ($script:animating) { return }
+    if ($script:expanded) { Collapse-Panel } else { Expand-Panel }
+}
+
+$island.Add_MouseLeftButtonUp({ Write-Trace 'island click'; Expand-Panel })
+
+# 胶囊右键只有两件事：展开，或者真的退出（面板常驻时总得有个出口）
+$islandCtx = New-Object System.Windows.Controls.ContextMenu
+$miExpand = New-Object System.Windows.Controls.MenuItem
+$miExpand.Header = '展开面板'
+$miQuit   = New-Object System.Windows.Controls.MenuItem
+$miQuit.Header = '退出工具面板'
+[void]$islandCtx.Items.Add($miExpand)
+[void]$islandCtx.Items.Add($miQuit)
+$islandCtx.Background  = New-Brush $theme.card
+$islandCtx.BorderBrush = New-Brush $theme.border
+$islandCtx.BorderThickness = '0'
+$islandCtx.Padding = '4'
+$islandCtx.Template = $ctx.Template
+$miExpand.Template = $miTpl
+$miQuit.Template   = $miTpl
+$island.ContextMenu = $islandCtx
+$miExpand.Add_Click({ Expand-Panel })
+$miQuit.Add_Click({ $script:quitting = $true; $win.Close() })
+Write-Trace 'island ready'
+
+# ---------------------------------------------------------------- 全局热键
+# 想直接拿 Win 键唤起，但单击 Win 键是系统的开始菜单，抢它要装全局键盘钩子，
+# 会把开始菜单弄坏。所以注册 Win 的组合键，抢不到就依次退到普通组合键。
+$script:hotkeyOk = $false
+$script:hotkeyLabel = ''
+try {
+    Add-Type -Namespace TP -Name Hot -MemberDefinition @'
+[DllImport("user32.dll")] public static extern bool RegisterHotKey(IntPtr hWnd, int id, uint mods, uint vk);
+[DllImport("user32.dll")] public static extern bool UnregisterHotKey(IntPtr hWnd, int id);
+'@
+} catch { }
+
+# 必须等窗口有 HWND 才能注册（ShowDialog 之前句柄是 0），所以在 ContentRendered 里调
+function Register-Hotkey {
+    if (-not $script:hkTry) { $script:hkTry = 0 }
+    $script:hkTry++
+    try {
+        $hWnd = (New-Object System.Windows.Interop.WindowInteropHelper($win)).Handle
+        if ($hWnd -eq [IntPtr]::Zero) { Write-Trace 'hotkey: hwnd=0, skipped'; return }
+        if (-not $script:hkSource) {
+            $script:hkSource = [System.Windows.Interop.HwndSource]::FromHwnd($hWnd)
+            $script:hkHook = [System.Windows.Interop.HwndSourceHook]{
+                param($h, $msg, $w, $l, [ref]$handled)
+                if ($msg -eq 0x0312) { Write-Trace 'hotkey fired'; Toggle-Panel; $handled.Value = $true }
+                return [IntPtr]::Zero
+            }
+            $script:hkSource.AddHook($script:hkHook)
+        }
+        # MOD_ALT=1 MOD_CONTROL=2 MOD_SHIFT=4 MOD_WIN=8；VK_OEM_3=反引号，VK_SPACE=空格
+        # 先绑 Ctrl+Alt+Space 这个不受系统菜单干扰的；再把 Win + ` 也挂上，两个都能用。
+        # 只用 Win 组合的话，第一次按键常常被开始菜单吃掉，体验很怪。
+        $cands = @(
+            [pscustomobject]@{ Label = 'Ctrl + Alt + Space'; Mods = 3; Vk = 32;  Id = 9001 }
+            [pscustomobject]@{ Label = 'Win + `';            Mods = 8; Vk = 192; Id = 9002 }
+        )
+        foreach ($c in $cands) {
+            if ([TP.Hot]::RegisterHotKey($hWnd, [int]$c.Id, [uint32]$c.Mods, [uint32]$c.Vk)) {
+                if (-not $script:hotkeyOk) {
+                    $script:hotkeyOk = $true
+                    $script:hotkeyLabel = [string]$c.Label
+                }
+            }
+        }
+    } catch {
+        Write-Trace ('hotkey failed: ' + $_.Exception.Message)
+    }
+    if ($script:hotkeyOk) {
+        $islandHint.Text = $script:hotkeyLabel
+        $islandHint.Foreground = New-Brush $theme.muted
+    } else {
+        $islandHint.Text = '展开 ⌄'
+        # 上一个实例刚退出时，它的热键可能还没释放，隔一会儿再抢一次
+        if ($script:hkTry -lt 4) {
+            $t = New-Object System.Windows.Threading.DispatcherTimer
+            $t.Interval = [TimeSpan]::FromMilliseconds(800)
+            $t.Add_Tick({ $t.Stop(); Register-Hotkey })
+            $t.Start()
+        }
+    }
+    Write-Trace ('hotkey: ok={0} key={1} try={2}' -f $script:hotkeyOk, $script:hotkeyLabel, $script:hkTry)
+}
+
+# 位置不再随窗口变化（灵动岛固定贴屏幕顶部居中），关窗时没必要再回写 left/top
+$win.Add_Closed({
+    Write-Trace 'closed'
+})
+
+$win.Add_ContentRendered({
+    # 窗口有 HWND 了，先挂热键
+    Register-Hotkey
+    # 首帧已经画出来了：通知 exe 把启动动画收掉，然后开始补图标
+    try {
+        $evName = if ($env:TOOLSPANEL_READY) { $env:TOOLSPANEL_READY } else { 'Local\ToolsPanelReady' }
+        $ev = [System.Threading.EventWaitHandle]::OpenExisting($evName)
+        [void]$ev.Set()
+        $ev.Dispose()
+    } catch { }
+    $win.Dispatcher.BeginInvoke([Action]{ Pump-Groups },
+        [System.Windows.Threading.DispatcherPriority]::Background) | Out-Null
+    $win.Dispatcher.BeginInvoke([Action]{ Pump-Icons 3 },
+        [System.Windows.Threading.DispatcherPriority]::Background) | Out-Null
+    Write-Trace 'content rendered'
+    $win.Activate() | Out-Null
+    # 常驻顶部：别的程序一弹窗就把胶囊压住的话，用户会以为它没了
+    $win.Topmost = $true
+    Write-WindowPos
+})
+
+# 失焦就把面板收回胶囊。给 150ms 缓冲——点工具启动、拉出右键菜单都会让窗口瞬间失焦，
+# 立刻收会像"点一下面板就没了"。
+$script:blurTimer = New-Object System.Windows.Threading.DispatcherTimer
+$script:blurTimer.Interval = [TimeSpan]::FromMilliseconds(150)
+$script:blurTimer.Add_Tick({
+    $script:blurTimer.Stop()
+    if (-not $script:expanded -or $script:animating) { return }
+    if ($script:editing) { return }
+    if ($ctx.IsOpen -or $islandCtx.IsOpen) { return }
+    if ($win.IsActive) { return }
+    Collapse-Panel
+})
+$win.Add_Deactivated({
+    if (-not $script:expanded) { return }
+    if ($script:editing) { return }
+    $script:blurTimer.Stop()
+    $script:blurTimer.Start()
 })
 Write-Trace ("showing (icon cache: hit={0} miss={1})" -f $script:iconHits, $script:iconMiss)
 [void]$win.ShowDialog()

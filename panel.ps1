@@ -2733,12 +2733,16 @@ function Register-Hotkey {
         $islandHint.Foreground = New-Brush $theme.muted
     } else {
         $islandHint.Text = '展开 ⌄'
-        # 上一个实例刚退出时，它的热键可能还没释放，隔一会儿再抢一次
+        # 上一个实例刚退出时，它的热键可能还没释放，隔一会儿再抢一次。
+        # 计时器必须挂在 $script 上：只存在局部变量里的话，函数一返回就没人引用，
+        # GC 会把它收走，Tick 永远不会再来 —— 表现就是「重试了 4 次」但其实一次没重试。
         if ($script:hkTry -lt 4) {
+            if ($script:hkRetryTimer) { $script:hkRetryTimer.Stop() }
             $t = New-Object System.Windows.Threading.DispatcherTimer
             $t.Interval = [TimeSpan]::FromMilliseconds(800)
-            $t.Add_Tick({ $t.Stop(); Register-Hotkey })
+            $t.Add_Tick({ $script:hkRetryTimer.Stop(); Register-Hotkey })
             $t.Start()
+            $script:hkRetryTimer = $t
         }
     }
     Write-Trace ('hotkey: ok={0} key={1} try={2}' -f $script:hotkeyOk, $script:hotkeyLabel, $script:hkTry)

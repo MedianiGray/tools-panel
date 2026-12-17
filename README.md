@@ -1,4 +1,4 @@
-﻿# ToolsPanel · 工具面板
+# ToolsPanel · 工具面板
 
 一个**收起来只剩一枚胶囊**的磁贴式工具启动器。平时屏幕顶部中央蹲着一条 460×48 的小胶囊，鼠标一离开就整条沉到屏幕外、只留一条边；鼠标碰到屏幕顶边它滑回来，单击或按热键就长开成一屏分类清晰的图标网格，再按一下就缩回去。
 
@@ -7,7 +7,7 @@
 用 Windows 自带的 PowerShell 和 WPF 写成，不需要安装运行时、不需要管理员权限、不写注册表、不开服务、不建计划任务（除非你自己把「开机自启」打开）。
 
 **产品介绍页**：<https://medianigray.github.io/tools-panel/>
-**直接下载**：[ToolsPanel.exe（单文件，约 175 KB）](https://github.com/MedianiGray/tools-panel/releases/latest)
+**直接下载**：[ToolsPanel.exe（单文件，约 174 KB）](https://github.com/MedianiGray/tools-panel/releases/latest)
 
 ![screenshot](screenshots/panel.png)
 

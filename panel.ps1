@@ -24,7 +24,7 @@ $here = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvoca
 # 设了 TOOLSPANEL_HOME 就以它为准；直接跑脚本时该变量为空，行为与原来一致。
 $configRoot = if ($env:TOOLSPANEL_HOME) { $env:TOOLSPANEL_HOME } else { $here }
 $cfgPath = Join-Path $configRoot 'config.json'
-$script:version = '1.7.0'
+$script:version = '1.8.0'
 # 保存后自动重启时置 true，避免关窗回调把「正在退出」误当成用户拖过窗口
 $script:restarting = $false
 
@@ -57,7 +57,11 @@ function New-DefaultConfig {
             winkey    = $true    # Win 键伴生：按一下 Win，面板贴到开始菜单右边一起出现
             monitor   = $true    # 胶囊上显示 CPU / 内存占用
             sysswitch = $true    # 系统切换：整套桌面外观在 Win11/10/8.1/7/XP 之间换，换前留底
+            boost     = $true    # 电脑加速：内存压过阈值时回收各进程工作集，不用手动点
         }
+        # 电脑加速：只有内存真的高了才动手，动完留一段冷却，避免在两三 G 之间来回抖。
+        # threshold 是百分比，cooldownSec 是两次加速之间的最短间隔。
+        boost       = [ordered]@{ threshold = 85; cooldownSec = 300 }
         # Win 键伴生：开始菜单宽度、和面板之间留的缝、开始菜单之外再给面板留多少边
         winmode     = [ordered]@{ menuWidth = 640; gap = 16; margin = 24 }
         # 系统监视的采样间隔（毫秒）。太快没意义，太慢跳动明显。
@@ -158,6 +162,7 @@ $script:featAutostart = Get-Feat 'autostart' $false
 $script:featWinkey    = Get-Feat 'winkey'    $true
 $script:featMonitor   = Get-Feat 'monitor'   $true
 $script:featSysswitch = Get-Feat 'sysswitch' $true
+$script:featBoost     = Get-Feat 'boost'     $true
 
 $winmCfg = $cfg.winmode
 if ($null -eq $winmCfg) { $winmCfg = [pscustomobject]@{ menuWidth = 640; gap = 16; margin = 24 } }
@@ -168,6 +173,11 @@ $script:menuMargin = [int]$winmCfg.margin
 $monCfg = $cfg.monitor
 if ($null -eq $monCfg) { $monCfg = [pscustomobject]@{ interval = 3000 } }
 $script:monInterval = [int]$monCfg.interval
+
+$boostCfg = $cfg.boost
+if ($null -eq $boostCfg) { $boostCfg = [pscustomobject]@{ threshold = 85; cooldownSec = 300 } }
+$script:boostThreshold = [Math]::Max(50, [Math]::Min(98, [int]$boostCfg.threshold))
+$script:boostCooldown  = [Math]::Max(30, [int]$boostCfg.cooldownSec)
 
 $peekCfg = $cfg.peek
 if ($null -eq $peekCfg) { $peekCfg = [pscustomobject]@{ delay = 900; reveal = 6; hotzone = 10 } }
@@ -217,6 +227,10 @@ namespace TP2 {
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(string cls, string title);
         [DllImport("kernel32.dll")] public static extern bool GetSystemTimes(out ulong idle, out ulong kernel, out ulong user);
         [DllImport("kernel32.dll")] public static extern bool GlobalMemoryStatusEx([In, Out] MEMSTAT buf);
+        // 电脑加速：只对工作集下手，把物理页交还系统，进程下次用到再缺页调回来。
+        [DllImport("kernel32.dll")] public static extern IntPtr OpenProcess(int access, bool inherit, int pid);
+        [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr h);
+        [DllImport("psapi.dll")] public static extern bool EmptyWorkingSet(IntPtr h);
     }
 
     public static class Watch {
@@ -264,6 +278,76 @@ namespace TP2 {
                 }
                 Thread.Sleep(40);
             }
+        }
+    }
+
+    // 电脑加速。放 C# 里跑有两个原因：一是 PowerShell 逐进程循环要 400ms 以上，
+    // 放在 UI 线程会把胶囊冻住；二是这里全是静态方法，后台线程不碰 runspace。
+    // 只做 EmptyWorkingSet，不杀进程、不清系统文件缓存（那要提权）。
+    public static class Boost {
+        public static volatile bool Running = false;
+        public static int LastFreed = -1;
+        public static int LastHit = 0;
+        public static int LastTicks = 0;
+
+        static readonly string[] Skip = new string[] {
+            "idle", "system", "registry", "memory compression", "memcompression",
+            "csrss", "wininit", "services", "lsass", "smss", "winlogon",
+            "svchost", "fontdrvhost", "dwm", "msmpeng", "securityhealthservice",
+            "wudfhost", "audiodg"
+        };
+
+        public static void RunAsync() {
+            if (Running) return;
+            Running = true;
+            LastFreed = -1;
+            Thread th = new Thread(Core);
+            th.IsBackground = true;
+            th.Priority = ThreadPriority.BelowNormal;
+            th.Start();
+        }
+
+        static bool IsSkip(string n) {
+            for (int i = 0; i < Skip.Length; i++) {
+                if (Skip[i] == n) return true;
+            }
+            return false;
+        }
+
+        static long AvailMB() {
+            Sys.MEMSTAT m = new Sys.MEMSTAT();
+            if (!Sys.GlobalMemoryStatusEx(m)) return -1;
+            return (long)(m.ullAvailPhys / (1024L * 1024L));
+        }
+
+        static void Core() {
+            int hit = 0;
+            try {
+                long before = AvailMB();
+                System.Diagnostics.Process[] all = System.Diagnostics.Process.GetProcesses();
+                foreach (System.Diagnostics.Process p in all) {
+                    IntPtr h = IntPtr.Zero;
+                    try {
+                        int pid = p.Id;
+                        // pid 0-4 是 Idle/System/csrss 这类，工作集动了会把整机拖死
+                        if (pid <= 4) continue;
+                        if (IsSkip(p.ProcessName.ToLower())) continue;
+                        h = Sys.OpenProcess(0x1100, false, pid);  // SET_QUOTA | QUERY_LIMITED
+                        if (h == IntPtr.Zero) continue;
+                        if (Sys.EmptyWorkingSet(h)) hit++;
+                    } catch {
+                    } finally {
+                        if (h != IntPtr.Zero) { try { Sys.CloseHandle(h); } catch { } }
+                        try { p.Dispose(); } catch { }
+                    }
+                }
+                long after = AvailMB();
+                if (before > 0 && after > 0) LastFreed = (int)(after - before);
+            } catch {
+            }
+            LastHit = hit;
+            LastTicks = Environment.TickCount;
+            Running = false;
         }
     }
 }
@@ -2284,6 +2368,20 @@ $miSystems.Header = '系统切换…'
 $miSystems.Template = $miTpl
 if ($script:featSysswitch) { [void]$islandCtx.Items.Insert(1, $miSystems) }
 
+# 立即加速：等不及阈值触发时随手点一下。关掉「电脑加速」开关，菜单里也不出现。
+$miBoost = New-Object System.Windows.Controls.MenuItem
+$miBoost.Header = '立即加速'
+$miBoost.Template = $miTpl
+if ($script:featBoost) { [void]$islandCtx.Items.Insert(1, $miBoost) }
+$miBoost.Add_Click({
+    Write-Trace 'boost manual'
+    if (Invoke-Boost) {
+        $script:boostNote = '加速中'
+        $script:boostNoteAt = Get-Date
+    }
+    try { Update-Stat } catch { }
+})
+
 # ---------------------------------------------------------------- 功能开关
 # 每一项都能单独关掉，关掉就等于这个功能不存在：
 # 只留工具面板本体、其余全关，它就只是一个普通的磁贴启动器。
@@ -2295,12 +2393,14 @@ $script:featDraft = [ordered]@{
     winkey    = $script:featWinkey
     monitor   = $script:featMonitor
     sysswitch = $script:featSysswitch
+    boost     = $script:featBoost
 }
 
 $featMeta = @(
     [pscustomobject]@{ Key = 'autohide';  Label = '屏幕边缘隐藏'; Desc = '鼠标离开后胶囊沉到屏幕外，只留一条边；碰到屏幕顶边滑回来' }
     [pscustomobject]@{ Key = 'clock';     Label = '收起态显示时间'; Desc = '胶囊右侧带一个 HH:mm，每 10 秒跟一次系统时间' }
     [pscustomobject]@{ Key = 'monitor';   Label = '系统占用';     Desc = '胶囊上显示 CPU 与内存占用，过 80% 转红；3 秒采一次' }
+    [pscustomobject]@{ Key = 'boost';     Label = '电脑加速';     Desc = '内存过 85% 自动回收各进程工作集，回收量临时显示在胶囊上；关掉就完全不动手' }
     [pscustomobject]@{ Key = 'hotkey';    Label = '全局热键';     Desc = 'Ctrl + Alt + Space，任意窗口下都能唤起或收起' }
     [pscustomobject]@{ Key = 'winkey';    Label = 'Win 键伴生';   Desc = '按一下 Win，面板贴到开始菜单右边一起出现；开始菜单收走它也跟着收' }
     [pscustomobject]@{ Key = 'sysswitch'; Label = '系统切换';     Desc = '胶囊右键多一项「系统切换」：强调色、明暗、任务栏、壁纸整套换，换前自动留底' }
@@ -2356,7 +2456,7 @@ function Show-FeatureWindow {
     $fw.AllowsTransparency = $true
     $fw.Background = 'Transparent'
     $fw.Width = 480
-    $fw.Height = 492
+    $fw.Height = 546
     $fw.WindowStartupLocation = 'CenterScreen'
     $fw.Topmost = $true
     $fw.ShowInTaskbar = $false
@@ -2512,7 +2612,7 @@ function Show-FeatureWindow {
         try {
             $raw = [IO.File]::ReadAllText($cfgPath, [Text.Encoding]::UTF8) | ConvertFrom-Json
             $featObj = [ordered]@{}
-            foreach ($k in @('autohide', 'clock', 'monitor', 'hotkey', 'winkey', 'sysswitch', 'autostart')) {
+            foreach ($k in @('autohide', 'clock', 'monitor', 'boost', 'hotkey', 'winkey', 'sysswitch', 'autostart')) {
                 $featObj[$k] = [bool]$script:featDraft[$k]
             }
             $raw | Add-Member -NotePropertyName features -NotePropertyValue ([pscustomobject]$featObj) -Force
@@ -3154,19 +3254,74 @@ function Get-MemPercent {
     } catch { return -1 }
 }
 
+# ---------------------------------------------------------------- 电脑加速
+# 只做一件事：把各进程的工作集交还系统（EmptyWorkingSet）。
+# 不杀进程、不动页面文件、不碰系统缓存——前两个有风险，后一个要提权普通账户做不到。
+# 代价是进程下次访问时缺页重读，所以只在内存真紧张时动手，并且带冷却。
+$script:boostLast   = [DateTime]::MinValue
+$script:boostBusy   = $false
+$script:boostNote   = ''
+$script:boostNoteAt = [DateTime]::MinValue
+
+# 跳过名单在 TP2.Boost 里（C# 端判断），这里只留状态位
+
+function Invoke-Boost {
+    param([switch]$Auto)
+    if (-not $script:nativeOk) { return $false }
+    if ($script:boostBusy) { return $false }
+    # 真正的循环在 TP2.Boost 的后台线程里，这里只负责发车，绝不阻塞界面
+    if ([TP2.Boost]::Running) { return $false }
+    $script:boostBusy = $true
+    [TP2.Boost]::RunAsync()
+    Write-Trace ('boost: start auto={0}' -f [bool]$Auto)
+    return $true
+}
+
 function Update-Stat {
+    if (-not $script:featMonitor -and -not $script:featBoost) { return }
+
+    # 后台加速跑完了就收尾：记下这次释放了多少，胶囊顶上显示 6 秒
+    if ($script:boostBusy -and $script:nativeOk -and -not [TP2.Boost]::Running) {
+        $script:boostBusy = $false
+        $script:boostLast = Get-Date
+        $freed = [int][TP2.Boost]::LastFreed
+        if ($freed -ge 0) {
+            $script:boostNote = ('↓{0}MB' -f $freed)
+            $script:boostNoteAt = Get-Date
+            Write-Trace ('boost: island shows {0}' -f $script:boostNote)
+        }
+        Write-Trace ('boost: done procs={0} freed={1}MB' -f [TP2.Boost]::LastHit, $freed)
+    }
+
+    $c = Get-CpuPercent
+    $m = Get-MemPercent
+
+    # 自动加速：内存过阈值、冷却也过了，就自己动一次手。
+    # 这一步放在「系统占用」的显示判断之前——关掉数字显示只影响胶囊外观，
+    # 加速是独立的一档，照样工作。
+    if ($script:featBoost -and -not $script:boostBusy -and $m -ge $script:boostThreshold) {
+        if (((Get-Date) - $script:boostLast).TotalSeconds -ge $script:boostCooldown) {
+            [void](Invoke-Boost -Auto)
+        }
+    }
+
     if (-not $script:featMonitor) {
         $islandStat.Visibility = 'Collapsed'
         return
     }
+
     $islandStat.Visibility = 'Visible'
-    $c = Get-CpuPercent
-    $m = Get-MemPercent
     $statCpu.Text = if ($c -ge 0) { "CPU $c%" } else { 'CPU --' }
-    $statMem.Text = if ($m -ge 0) { "内存 $m%" } else { '内存 --' }
-    # 过 80% 转红：不用点开任何东西就知道该关几个程序了
     $statCpu.Foreground = if ($c -ge 80) { $brushStatHot } else { $brushStatOk }
-    $statMem.Foreground = if ($m -ge 80) { $brushStatHot } else { $brushStatOk }
+    # 刚加速完的几秒里，把释放量顶在内存位置，让人知道它自动动过手
+    if ($script:boostNote -and ((Get-Date) - $script:boostNoteAt).TotalSeconds -lt 6) {
+        $statMem.Text = $script:boostNote
+        $statMem.Foreground = $brushStatOk
+    } else {
+        $statMem.Text = if ($m -ge 0) { "内存 $m%" } else { '内存 --' }
+        # 过 80% 转红：不用点开任何东西就知道该关几个程序了
+        $statMem.Foreground = if ($m -ge 80) { $brushStatHot } else { $brushStatOk }
+    }
 }
 
 # 先空采一次建立基线，第一次 tick 就能给出真实数字
@@ -3175,7 +3330,7 @@ Update-Stat
 $script:statTimer = New-Object System.Windows.Threading.DispatcherTimer
 $script:statTimer.Interval = [TimeSpan]::FromMilliseconds([Math]::Max(1000, $script:monInterval))
 $script:statTimer.Add_Tick({ Update-Stat })
-if ($script:featMonitor) { $script:statTimer.Start() }
+if ($script:featMonitor -or $script:featBoost) { $script:statTimer.Start() }
 
 # ---------------------------------------------------------------- Win 键伴生
 # 目标是"融合进按 Win 后弹出的那个界面"。勘察结果：Win10 开始菜单是 XAML 岛，

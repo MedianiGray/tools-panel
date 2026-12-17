@@ -1,8 +1,0 @@
-﻿198: <nav class="links">
-199: <a href="#winmode">Win 键</a>
-200: <a href="#feature">能力</a>
-201: <a href="#auto">自动识别</a>
-202: <a href="#start">上手</a>
-203: <a href="#keys">快捷键</a>
-204: <a href="#faq">疑问</a>
-206: </nav>

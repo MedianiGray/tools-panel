@@ -1,7 +1,0 @@
-﻿native loaded, types=True
-IsAdmin = True
-panel pid check ok
-before: avail=2279MB commit=14260MB cache=1857MB
-purgeStandby = True  lastErr=0  274ms  -> avail=2262MB
-flushFileCache = True  lastErr=0  13ms  -> cache=115MB avail=2300MB
-emptyWorkingSet: freed=566MB procs=213  461ms  -> avail=2865MB

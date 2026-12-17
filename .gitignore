@@ -28,3 +28,9 @@ dist/panel.log.*
 dist/shell-snapshot.json
 dist/wallpapers/_original.png
 dist/wallpapers/
+
+# 临时排查产物
+.probe*
+.cs*.txt
+.syn.txt
+shot-*.png

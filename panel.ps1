@@ -24,11 +24,18 @@ $here = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvoca
 # 设了 TOOLSPANEL_HOME 就以它为准；直接跑脚本时该变量为空，行为与原来一致。
 $configRoot = if ($env:TOOLSPANEL_HOME) { $env:TOOLSPANEL_HOME } else { $here }
 $cfgPath = Join-Path $configRoot 'config.json'
-$script:version = '1.11.0'
+$script:version = '1.12.0'
 # 脚本自己的路径：提权重启时要按原样再拉一遍（exe 里跑时 $PSCommandPath 指向释放出来的 runtime\panel.ps1）
 $script:selfPath = $PSCommandPath
 # 保存后自动重启时置 true，避免关窗回调把「正在退出」误当成用户拖过窗口
 $script:restarting = $false
+
+# 单实例：双击两次不该并排两个胶囊。抢不到锁说明已经有一份在跑，
+# 这一份直接退场；真正要看界面就点托盘图标或按热键。
+$script:single = New-Object System.Threading.Mutex($false, 'Local\ToolsPanelSingleInstance')
+if (-not $script:single.WaitOne(0)) {
+    exit
+}
 
 # ---------------------------------------------------------------- 默认配置
 
@@ -64,6 +71,18 @@ function New-DefaultConfig {
         # 电脑加速：只有内存真的高了才动手，动完留一段冷却，避免在两三 G 之间来回抖。
         # threshold 是百分比，cooldownSec 是两次加速之间的最短间隔。
         boost       = [ordered]@{ threshold = 85; cooldownSec = 300 }
+        # 自动清理：在「电脑加速」之上补两层——定时触发，以及清理档位。
+        # enabled 默认开、且继承原来的"过 85% 就清一次"行为，升级后手感不变。
+        # intervalMin 到点就清（0 = 不定时，默认）；threshold 是内存百分比（0 = 只按时间）。
+        # 两个都填就是「到点也清、过线也清」，谁先到算谁。
+        # level 三档：light 只回收工作集（免管理权）；medium 再清低优先待机列表；
+        # heavy 再加已修改页与文件缓存。后两档要管理员，普通账户自动降级成 light。
+        # logKeep 是清理历史保留条数，写进同目录的 memclean.json。
+        autoclean   = [ordered]@{ enabled = $true; intervalMin = 0; threshold = 85; cooldownSec = 300; level = 'light'; logKeep = 200 }
+        # 胶囊停哪儿。mode = float 是可拖的悬浮条（默认）；taskbar 贴任务栏内侧。
+        # anchor 只在 taskbar 模式生效：center 居中、right 靠右（时钟那边）。
+        # offset 是和任务栏之间留的空隙。
+        dock        = [ordered]@{ mode = 'float'; anchor = 'center'; offset = 8 }
         # 阈值提醒：某项压过阈值时胶囊转红并亮一个感叹号，回落到阈值以下 5 个点才复位
         # （滞回，不然在阈值上下来回抖会闪个不停）。netKB 填 0 表示不提醒网速。
         warn        = [ordered]@{ cpu = 90; mem = 90; temp = 85; netKB = 0; cooldownSec = 300 }
@@ -187,6 +206,33 @@ $boostCfg = $cfg.boost
 if ($null -eq $boostCfg) { $boostCfg = [pscustomobject]@{ threshold = 85; cooldownSec = 300 } }
 $script:boostThreshold = [Math]::Max(50, [Math]::Min(98, [int]$boostCfg.threshold))
 $script:boostCooldown  = [Math]::Max(30, [int]$boostCfg.cooldownSec)
+
+# ---- 自动清理策略 ----
+# 旧配置没有 autoclean 段时 Complete-Config 会补默认值，所以这里只做 clamp。
+$autoCfg = $cfg.autoclean
+if ($null -eq $autoCfg) { $autoCfg = [pscustomobject]@{ enabled = $true; intervalMin = 0; threshold = 85; cooldownSec = 300; level = 'light'; logKeep = 200 } }
+$script:autoEnabled    = [bool]$autoCfg.enabled
+# 间隔 0 表示不定时；给个下限 1 分钟，免得填 0.5 之类被取整成 0 后行为不明
+$script:autoIntervalMin = [Math]::Max(0, [Math]::Min(1440, [int]$autoCfg.intervalMin))
+# 阈值 0 表示只按时间；非 0 时夹到 50-98，跟手动加速同一套区间
+$script:autoThreshold  = if ([int]$autoCfg.threshold -le 0) { 0 } else { [Math]::Max(50, [Math]::Min(98, [int]$autoCfg.threshold)) }
+$script:autoCooldown   = [Math]::Max(30, [int]$autoCfg.cooldownSec)
+$script:autoLevel      = [string]$autoCfg.level
+if (@('light', 'medium', 'heavy') -notcontains $script:autoLevel) { $script:autoLevel = 'light' }
+$script:autoLogKeep    = [Math]::Max(20, [Math]::Min(2000, [int]$autoCfg.logKeep))
+# 上次自动清理的时间。初值取启动时刻：否则一开机内存本来就高，会立刻清一次，
+# 而那时系统正在预读，清了马上又被填满，纯属白折腾。
+$script:autoLast       = Get-Date
+$script:autoWhy        = ''
+
+# ---- 胶囊停靠 ----
+$dockCfg = $cfg.dock
+if ($null -eq $dockCfg) { $dockCfg = [pscustomobject]@{ mode = 'float'; anchor = 'center'; offset = 8 } }
+$script:dockMode   = [string]$dockCfg.mode
+if (@('float', 'taskbar') -notcontains $script:dockMode) { $script:dockMode = 'float' }
+$script:dockAnchor = [string]$dockCfg.anchor
+if (@('center', 'right') -notcontains $script:dockAnchor) { $script:dockAnchor = 'center' }
+$script:dockOffset = [Math]::Max(0, [Math]::Min(64, [int]$dockCfg.offset))
 
 $warnCfg = $cfg.warn
 if ($null -eq $warnCfg) { $warnCfg = [pscustomobject]@{ cpu = 90; mem = 90; temp = 85; netKB = 0; cooldownSec = 300 } }
@@ -355,6 +401,11 @@ namespace TP2 {
         public static int LastFreed = -1;
         public static int LastHit = 0;
         public static int LastTicks = 0;
+        // 这一档实际执行到了哪一层：0=只回收工作集 1=+低优先待机 2=+已修改页 3=+文件缓存
+        // 拿不到管理员时停在 0，界面据此说明"降级跑了"，而不是假装清了。
+        public static int DeepStep = 0;
+        public static int LastMs = 0;
+        public static volatile string Level = "light";
 
         static readonly string[] Skip = new string[] {
             "idle", "system", "registry", "memory compression", "memcompression",
@@ -388,6 +439,7 @@ namespace TP2 {
 
         static void Core() {
             int hit = 0;
+            int t0 = Environment.TickCount;
             try {
                 long before = AvailMB();
                 System.Diagnostics.Process[] all = System.Diagnostics.Process.GetProcesses();
@@ -409,10 +461,27 @@ namespace TP2 {
                 }
                 long after = AvailMB();
                 if (before > 0 && after > 0) LastFreed = (int)(after - before);
+
+                // 分级：工作集回收完之后，管理员账户可以继续往下清。
+                // 顺序有讲究——先丢"低优先待机"这类最不急的干净页，代价最小；
+                // 再动已修改页（要先落盘，会抖一下）；最后才是文件缓存（接下来几秒读盘变慢）。
+                DeepStep = 0;
+                string lv = Level;
+                if (lv != "light" && Deep.IsAdmin()) {
+                    if (Deep.PurgeLowPriority()) DeepStep = 1;
+                    if (lv == "heavy") {
+                        if (Deep.PurgeModified()) DeepStep = 2;
+                        if (Deep.FlushFileCache()) DeepStep = 3;
+                    }
+                    // 深清之后可用的物理内存还会再涨一截，重新量一次覆盖前面的读数
+                    long after2 = AvailMB();
+                    if (before > 0 && after2 > 0) LastFreed = (int)(after2 - before);
+                }
             } catch {
             }
             LastHit = hit;
             LastTicks = Environment.TickCount;
+            LastMs = LastTicks - t0;
             Running = false;
         }
     }
@@ -2487,6 +2556,82 @@ function Set-WindowFinal([double]$w, [double]$h, [double]$l, [double]$t) {
     $win.BeginAnimation([System.Windows.Window]::TopProperty,   $null)
 }
 
+# ---------------------------------------------------------------- 胶囊停靠
+# TrafficMonitor 那种"嵌进任务栏"在这里没法照搬：WPF 的透明圆角窗必须带
+# WS_EX_LAYERED，而分层窗口不能当子窗口 —— 真 SetParent 到任务栏的结果是透明失效、
+# 变成一个黑方块。所以走"贴着任务栏"这条路：读工作区算出任务栏在哪一边，
+# 把胶囊摆到任务栏内侧，并在任务栏位置/高度变化时跟着走。
+# 观感和嵌进去一样，但 explorer 重启、系统更新都不会把它弄坏。
+
+function Get-DockTarget {
+    # 工作区是 DIP，Screen.Bounds 是物理像素，要按当前 DPI 换过来才能比
+    $scale = 1.0
+    try { $scale = [System.Windows.Media.VisualTreeHelper]::GetDpi($win).DpiScaleX } catch { }
+    $scr = $null
+    try { $scr = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds } catch { }
+    $live = [System.Windows.SystemParameters]::WorkArea
+
+    $l = [Math]::Round($live.Left + ($live.Width - $islandW) / 2)
+    if ($script:dockAnchor -eq 'right') {
+        $l = [Math]::Round($live.Left + $live.Width - $islandW - 18)
+    }
+    if ($l -lt $live.Left) { $l = [Math]::Round($live.Left) }
+
+    $t = [Math]::Round($live.Top + 10)
+    if ($scr -and $scale -gt 0) {
+        $sh = $scr.Height / $scale
+        $bottomGap = $sh - ($live.Top + $live.Height)
+        $topGap = $live.Top
+        if ($bottomGap -gt 20) {
+            # 任务栏在底部：贴它的上沿，往上让出 offset
+            $t = [Math]::Round($live.Top + $live.Height - $islandH - $script:dockOffset)
+        } elseif ($topGap -gt 20) {
+            # 任务栏在顶部：贴它的下沿
+            $t = [Math]::Round($live.Top + $script:dockOffset)
+        }
+        # 任务栏在左/右侧时不特殊处理，沿用顶部那条——竖着摆一条横胶囊更丑
+    }
+    return @([int]$l, [int]$t)
+}
+
+function Update-IslandDock {
+    param([switch]$Force)
+    if ($script:dockMode -ne 'taskbar') {
+        if ($Force) {
+            # 从贴靠切回悬浮：回到屏幕顶部居中
+            $live = [System.Windows.SystemParameters]::WorkArea
+            $script:islandLeft = [Math]::Round($live.Left + ($live.Width - $islandW) / 2)
+            $script:islandTop  = [Math]::Round($live.Top + 10)
+            $script:islandPeekTop = $script:islandTop - $islandH + [Math]::Max(3, $script:peekReveal)
+            if (-not $script:expanded -and -not $script:animating) {
+                $win.Left = $script:islandLeft
+                $win.Top  = $script:islandTop
+            }
+            Write-Trace ('dock: float at {0},{1}' -f $script:islandLeft, $script:islandTop)
+        }
+        return
+    }
+
+    $pos = Get-DockTarget
+    if (-not $Force -and $pos[0] -eq $script:islandLeft -and $pos[1] -eq $script:islandTop) { return }
+    $script:islandLeft = $pos[0]
+    $script:islandTop  = $pos[1]
+    # 贴任务栏之后不再下沉：沉下去会钻到任务栏后面，鼠标根本够不到
+    $script:islandPeekTop = $script:islandTop
+    if (-not $script:expanded -and -not $script:animating) {
+        $win.Left = $script:islandLeft
+        $win.Top  = $script:islandTop
+        $script:peekHidden = $false
+    }
+    Write-Trace ('dock: taskbar {0} at {1},{2}' -f $script:dockAnchor, $script:islandLeft, $script:islandTop)
+}
+
+# 一秒看一次任务栏：位置变了才动，没变什么都不做。
+# 只在 taskbar 模式下启用，悬浮模式下这条定时器根本不用起。
+$script:dockTimer = New-Object System.Windows.Threading.DispatcherTimer
+$script:dockTimer.Interval = [TimeSpan]::FromMilliseconds(1000)
+$script:dockTimer.Add_Tick({ if ($script:dockMode -eq 'taskbar') { Update-IslandDock } })
+
 # ---------------------------------------------------------------- 屏幕边缘隐藏
 # 鼠标离开一会儿之后胶囊不是消失，而是往下沉，只留一条边露在屏幕里；
 # 鼠标碰到屏幕顶边（或者那块边）就滑出来。平时几乎不占视野。
@@ -2531,6 +2676,8 @@ $script:peekTimer = New-Object System.Windows.Threading.DispatcherTimer
 $script:peekTimer.Interval = [TimeSpan]::FromMilliseconds(120)
 $script:peekTimer.Add_Tick({
     if (-not $script:featAutohide) { return }
+    # 贴任务栏时不下沉：沉下去会钻到任务栏后面，鼠标够不到，等于自己把自己藏没了
+    if ($script:dockMode -eq 'taskbar') { return }
     if ($script:expanded -or $script:animating) { return }
     if ($script:editing) { return }
     if ($ctx -and $ctx.IsOpen) { return }
@@ -2588,7 +2735,16 @@ function Expand-Panel {
         $script:expandW = $panelW
         $script:expandH = $panelH
         $script:expandL = $panelLeft
-        $script:expandT = $panelTop
+        # 起点跟着胶囊当前所在：贴任务栏时面板从任务栏往上长，不会先跳到屏幕顶部再下来
+        $script:expandT = $script:islandTop
+        if ($script:dockMode -eq 'taskbar') {
+            $live = [System.Windows.SystemParameters]::WorkArea
+            if ($script:islandTop -gt ($live.Top + $live.Height / 2)) {
+                # 贴在底部：面板底边对齐胶囊底边，整块往上翻
+                $script:expandT = $script:islandTop + $islandH - $panelH
+                if ($script:expandT -lt $live.Top) { $script:expandT = $live.Top }
+            }
+        }
     }
     $script:animating = $true
     $script:expanded  = $true
@@ -2699,12 +2855,72 @@ $miBoost.Template = $miTpl
 if ($script:featBoost) { [void]$islandCtx.Items.Insert(1, $miBoost) }
 $miBoost.Add_Click(({
     Write-Trace 'boost manual'
-    if (Invoke-Boost) {
-        $script:boostNote = '加速中'
-        $script:boostNoteAt = Get-Date
-    }
+    if (Invoke-Boost) { Set-BoostNote '加速中' }
     try { Update-Stat } catch { }
 }).GetNewClosure())
+
+# 自动清理与清理历史：跟「立即加速」同属内存这一块，加速关掉就一起消失
+$miAuto = New-Object System.Windows.Controls.MenuItem
+$miAuto.Header = '自动清理…'
+$miAuto.Template = $miTpl
+$miAuto.Add_Click({ Show-CleanWindow })
+$miCleanLog = New-Object System.Windows.Controls.MenuItem
+$miCleanLog.Header = '清理历史…'
+$miCleanLog.Template = $miTpl
+$miCleanLog.Add_Click({ Show-CleanLogWindow })
+if ($script:featBoost) {
+    $ixBoost = $islandCtx.Items.IndexOf($miBoost)
+    if ($ixBoost -lt 0) { $ixBoost = 0 }
+    [void]$islandCtx.Items.Insert($ixBoost + 1, $miAuto)
+    [void]$islandCtx.Items.Insert($ixBoost + 2, $miCleanLog)
+}
+
+# 胶囊位置：三选一，当前那项前面打点。点完立刻落盘并挪位置，不用重启。
+$miDockFloat = New-Object System.Windows.Controls.MenuItem
+$miDockFloat.Template = $miTpl
+$miDockCenter = New-Object System.Windows.Controls.MenuItem
+$miDockCenter.Template = $miTpl
+$miDockRight = New-Object System.Windows.Controls.MenuItem
+$miDockRight.Template = $miTpl
+[void]$islandCtx.Items.Insert(1, $miDockFloat)
+[void]$islandCtx.Items.Insert(2, $miDockCenter)
+[void]$islandCtx.Items.Insert(3, $miDockRight)
+
+function Sync-DockMenu {
+    # 做成普通函数而不是闭包：闭包里读不到 $script:dockMode，菜单会永远不打点
+    $f = if ($script:dockMode -eq 'float') { '● ' } else { '   ' }
+    $c = if ($script:dockMode -eq 'taskbar' -and $script:dockAnchor -eq 'center') { '● ' } else { '   ' }
+    $r = if ($script:dockMode -eq 'taskbar' -and $script:dockAnchor -eq 'right') { '● ' } else { '   ' }
+    $miDockFloat.Header  = $f + '胶囊悬浮（屏幕顶部）'
+    $miDockCenter.Header = $c + '贴任务栏 · 居中'
+    $miDockRight.Header  = $r + '贴任务栏 · 靠右'
+}
+
+function Set-DockMode([string]$mode, [string]$anchor) {
+    $script:dockMode = if ($mode -eq 'taskbar') { 'taskbar' } else { 'float' }
+    $script:dockAnchor = if ($anchor -eq 'right') { 'right' } else { 'center' }
+    try {
+        $raw = [IO.File]::ReadAllText($cfgPath, [Text.Encoding]::UTF8) | ConvertFrom-Json
+        $dc = [ordered]@{ mode = $script:dockMode; anchor = $script:dockAnchor; offset = $script:dockOffset }
+        $raw | Add-Member -NotePropertyName dock -NotePropertyValue ([pscustomobject]$dc) -Force
+        [IO.File]::WriteAllText($cfgPath, ($raw | ConvertTo-Json -Depth 10), (New-Object Text.UTF8Encoding $false))
+        Write-Trace ('dock saved: ' + ($dc | ConvertTo-Json -Compress))
+    } catch {
+        Write-Trace ('dock save failed: ' + $_.Exception.Message)
+    }
+    if ($script:dockMode -eq 'taskbar') {
+        if (-not $script:dockTimer.IsEnabled) { $script:dockTimer.Start() }
+    } else {
+        $script:dockTimer.Stop()
+    }
+    Update-IslandDock -Force
+    Sync-DockMenu
+}
+
+$miDockFloat.Add_Click({ Set-DockMode 'float' 'center' })
+$miDockCenter.Add_Click({ Set-DockMode 'taskbar' 'center' })
+$miDockRight.Add_Click({ Set-DockMode 'taskbar' 'right' })
+Sync-DockMenu
 
 # 系统状态：三段内存 + 网速 + 分档清理。跟「系统占用」「网速」两个显示开关绑定——
 # 两个都关掉时，这块没有意义，菜单里也不出现。
@@ -3873,6 +4089,627 @@ function Show-WarnWindow {
     [void]$ww.ShowDialog()
 }
 
+# ---------------------------------------------------------------- 自动清理
+# 这一块是 Mem Reduct 里"自动清理"那套的等价物：按时间到点清、按内存过线清、
+# 清理分轻中重三档、每次清完记一笔。区别是不装服务、不常驻驱动，面板不开就不清。
+
+# 闭包里写不了 $script: 变量（.GetNewClosure() 会开一个新的动态模块，模块自带 script 作用域，
+# 在那种脚本块里写 $script:X 落在模块上，外面看不见）。所以所有"改全局状态"的动作
+# 都收进普通函数，由闭包去调函数。普通函数里的 $script: 指的就是本脚本。
+function Apply-AutoCfg([bool]$on, [int]$iv, [int]$th, [int]$cd, [string]$lv) {
+    $script:autoEnabled     = $on
+    $script:autoIntervalMin = $iv
+    $script:autoThreshold   = $th
+    $script:autoCooldown    = $cd
+    $script:autoLevel       = $lv
+}
+function Mark-CleanManual { $script:autoWhy = '' }
+
+# 提权重启：中、重两档要 SeProfileSingleProcessPrivilege 之类的权限，
+# 普通账户下只能降级成轻。这里不写"请右键以管理员运行"这种说明书，
+# 直接拉起一个提权实例，旧的这份自己退掉——否则会并排两份胶囊。
+function Restart-AsAdmin {
+    try {
+        if ($env:TOOLSPANEL_EXE -and (Test-Path -LiteralPath $env:TOOLSPANEL_EXE)) {
+            Start-Process -FilePath $env:TOOLSPANEL_EXE -Verb RunAs
+        } else {
+            Start-Process -FilePath 'powershell.exe' -Verb RunAs -ArgumentList @(
+                '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $script:selfPath)
+        }
+        Write-Trace 'elevate: new instance launched, old one quits'
+        $script:quitting = $true
+        if ($script:win) { $script:win.Close() }
+        return $true
+    } catch {
+        # 用户在 UAC 框上点了"否"也会走到这里
+        Write-Trace ('elevate failed: ' + $_.Exception.Message)
+        return $false
+    }
+}
+function Set-BoostNote([string]$text) {
+    $script:boostNote = $text
+    $script:boostNoteAt = Get-Date
+}
+
+function Show-CleanWindow {
+    Write-Trace ('cleanwin open: enabled={0} interval={1} thr={2} level={3}' -f $script:autoEnabled, $script:autoIntervalMin, $script:autoThreshold, $script:autoLevel)
+    # 局部变量存一份：闭包能捕获局部变量，读 $script: 则不行
+    $keepNow = [int]$script:autoLogKeep
+    $cw = New-Object System.Windows.Window
+    $cw.WindowStyle = 'None'
+    $cw.AllowsTransparency = $true
+    $cw.Background = 'Transparent'
+    $cw.Width = 452
+    $cw.Height = 456
+    $cw.WindowStartupLocation = 'CenterScreen'
+    $cw.Topmost = $true
+    $cw.ShowInTaskbar = $false
+
+    $card = New-Object System.Windows.Controls.Border
+    $card.CornerRadius = '16'
+    $card.Background = New-Brush $theme.background
+    $card.BorderBrush = New-Brush $theme.border
+    $card.BorderThickness = '1'
+    $card.Padding = '24,20,24,18'
+    $cw.Content = $card
+
+    $sp = New-Object System.Windows.Controls.StackPanel
+    $card.Child = $sp
+
+    $title = New-Object System.Windows.Controls.TextBlock
+    $title.Text = '自动清理'
+    $title.FontFamily = 'Microsoft YaHei UI'
+    $title.FontSize = 17
+    $title.FontWeight = 'SemiBold'
+    $title.Foreground = New-Brush $theme.text
+    [void]$sp.Children.Add($title)
+
+    $sub = New-Object System.Windows.Controls.TextBlock
+    $sub.Text = '到点清一次、内存过线清一次，两条谁先到算谁。间隔和阈值都填 0 就是纯手动。'
+    $sub.FontFamily = 'Microsoft YaHei UI'
+    $sub.FontSize = 11
+    $sub.Foreground = New-Brush $theme.muted
+    $sub.Margin = '0,6,0,14'
+    $sub.TextWrapping = 'Wrap'
+    [void]$sp.Children.Add($sub)
+
+    # ---- 开关那一行：一个可点的药丸，点一下反过来 ----
+    $rowOn = New-Object System.Windows.Controls.Grid
+    $rowOn.Margin = '0,0,0,10'
+    $c0 = New-Object System.Windows.Controls.ColumnDefinition; $c0.Width = '*'
+    $c1 = New-Object System.Windows.Controls.ColumnDefinition; $c1.Width = 'Auto'
+    [void]$rowOn.ColumnDefinitions.Add($c0)
+    [void]$rowOn.ColumnDefinitions.Add($c1)
+
+    $lbOn = New-Object System.Windows.Controls.TextBlock
+    $lbOn.Text = '自动清理'
+    $lbOn.FontFamily = 'Microsoft YaHei UI'
+    $lbOn.FontSize = 12
+    $lbOn.Foreground = New-Brush $theme.text
+    $lbOn.VerticalAlignment = 'Center'
+    [void]$rowOn.Children.Add($lbOn)
+
+    # 状态存在控件自己的 Uid 上，不放 $script: 变量：
+    # .GetNewClosure() 会把脚本块绑到一个动态模块，模块里的 $script: 是另一个作用域，
+    # 在读的瞬间拿到 $null——表现就是"明明开了却显示已关闭"。
+    $script:cleanDraftOn = [bool]$script:autoEnabled
+    $pill = New-Object System.Windows.Controls.Border
+    $pill.CornerRadius = '11'
+    $pill.Padding = '12,5'
+    $pill.Cursor = 'Hand'
+    $pill.Tag = 'noDrag'
+    $pill.Uid = if ($script:cleanDraftOn) { 'on' } else { 'off' }
+    $pillTxt = New-Object System.Windows.Controls.TextBlock
+    $pillTxt.FontFamily = 'Microsoft YaHei UI'
+    $pillTxt.FontSize = 11
+    $pill.Child = $pillTxt
+    [System.Windows.Controls.Grid]::SetColumn($pill, 1)
+    [void]$rowOn.Children.Add($pill)
+    $paintPill = {
+        if ($pill.Uid -eq 'on') {
+            $pill.Background = New-Brush $theme.accent
+            $pillTxt.Text = '已开启'
+            $pillTxt.Foreground = New-Brush '#FFFFFF'
+        } else {
+            $pill.Background = New-Brush $theme.input
+            $pillTxt.Text = '已关闭'
+            $pillTxt.Foreground = New-Brush $theme.muted
+        }
+    }.GetNewClosure()
+    & $paintPill
+    $pill.Add_MouseLeftButtonUp({
+        $pill.Uid = if ($pill.Uid -eq 'on') { 'off' } else { 'on' }
+        & $paintPill
+    }.GetNewClosure())
+    [void]$sp.Children.Add($rowOn)
+
+    $mkRow = {
+        param([string]$Label, [string]$Unit, [string]$Value)
+        $g = New-Object System.Windows.Controls.Grid
+        $g.Margin = '0,0,0,8'
+        $cc0 = New-Object System.Windows.Controls.ColumnDefinition; $cc0.Width = '*'
+        $cc1 = New-Object System.Windows.Controls.ColumnDefinition; $cc1.Width = 'Auto'
+        $cc2 = New-Object System.Windows.Controls.ColumnDefinition; $cc2.Width = '72'
+        [void]$g.ColumnDefinitions.Add($cc0)
+        [void]$g.ColumnDefinitions.Add($cc1)
+        [void]$g.ColumnDefinitions.Add($cc2)
+
+        $l = New-Object System.Windows.Controls.TextBlock
+        $l.Text = $Label
+        $l.FontFamily = 'Microsoft YaHei UI'
+        $l.FontSize = 12
+        $l.Foreground = New-Brush $theme.text
+        $l.VerticalAlignment = 'Center'
+        [void]$g.Children.Add($l)
+
+        $tb = New-Object System.Windows.Controls.TextBox
+        $tb.Text = $Value
+        $tb.FontFamily = 'Consolas'
+        $tb.FontSize = 12
+        $tb.Width = 66
+        $tb.Height = 26
+        $tb.Padding = '6,3'
+        $tb.TextAlignment = 'Right'
+        $tb.Background = New-Brush $theme.input
+        $tb.Foreground = New-Brush $theme.text
+        $tb.BorderBrush = New-Brush $theme.border
+        $tb.BorderThickness = '1'
+        $tb.Tag = 'noDrag'
+        [System.Windows.Controls.Grid]::SetColumn($tb, 1)
+        [void]$g.Children.Add($tb)
+
+        $u = New-Object System.Windows.Controls.TextBlock
+        $u.Text = $Unit
+        $u.FontFamily = 'Microsoft YaHei UI'
+        $u.FontSize = 11
+        $u.Foreground = New-Brush $theme.muted
+        $u.VerticalAlignment = 'Center'
+        $u.Margin = '8,0,0,0'
+        [System.Windows.Controls.Grid]::SetColumn($u, 2)
+        [void]$g.Children.Add($u)
+
+        [void]$sp.Children.Add($g)
+        return $tb
+    }
+
+    $tbInt  = & $mkRow '清理间隔（0 = 不定时）' '分钟' ([string]$script:autoIntervalMin)
+    $tbThr  = & $mkRow '内存阈值（0 = 只按时间）' '%'  ([string]$script:autoThreshold)
+    $tbCool = & $mkRow '两次之间至少隔' '秒' ([string]$script:autoCooldown)
+
+    # ---- 档位：三选一 ----
+    $lvHead = New-Object System.Windows.Controls.TextBlock
+    $lvHead.Text = '清理档位'
+    $lvHead.FontFamily = 'Microsoft YaHei UI'
+    $lvHead.FontSize = 12
+    $lvHead.Foreground = New-Brush $theme.text
+    $lvHead.Margin = '0,6,0,6'
+    [void]$sp.Children.Add($lvHead)
+
+    $lvWrap = New-Object System.Windows.Controls.Grid
+    $lvWrap.Margin = '0,0,0,6'
+    for ($i = 0; $i -lt 3; $i++) {
+        $cd = New-Object System.Windows.Controls.ColumnDefinition
+        $cd.Width = '*'
+        [void]$lvWrap.ColumnDefinitions.Add($cd)
+    }
+    $script:cleanDraftLevel = $script:autoLevel
+    $lvBoxes = [ordered]@{}
+    $paintLv = {
+        foreach ($k in $lvBoxes.Keys) {
+            $b = $lvBoxes[$k]
+            if ($b.Uid -eq 'sel') {
+                $b.Background = New-Brush $theme.accent
+                $b.Child.Foreground = New-Brush '#FFFFFF'
+            } else {
+                $b.Background = New-Brush $theme.input
+                $b.Child.Foreground = New-Brush $theme.muted
+            }
+        }
+    }.GetNewClosure()
+
+    $lvDefs = @(
+        [pscustomobject]@{ key = 'light';  name = '轻'; col = 0 }
+        [pscustomobject]@{ key = 'medium'; name = '中'; col = 1 }
+        [pscustomobject]@{ key = 'heavy';  name = '重'; col = 2 }
+    )
+    foreach ($d in $lvDefs) {
+        $key = [string]$d.key
+        $b = New-Object System.Windows.Controls.Border
+        $b.CornerRadius = '9'
+        $b.Padding = '0,8'
+        $b.Margin = '0,0,6,0'
+        $b.Cursor = 'Hand'
+        $b.Tag = 'noDrag'
+        [System.Windows.Controls.Grid]::SetColumn($b, [int]$d.col)
+        $t = New-Object System.Windows.Controls.TextBlock
+        $t.Text = [string]$d.name
+        $t.FontFamily = 'Microsoft YaHei UI'
+        $t.FontSize = 12
+        $t.HorizontalAlignment = 'Center'
+        $b.Child = $t
+        if ($key -eq $script:autoLevel) { $b.Uid = 'sel' }
+        $lvBoxes[$key] = $b
+        $b.Add_MouseLeftButtonUp({
+            foreach ($k in $lvBoxes.Keys) { $lvBoxes[$k].Uid = '' }
+            $b.Uid = 'sel'
+            & $paintLv
+        }.GetNewClosure())
+        [void]$lvWrap.Children.Add($b)
+    }
+    & $paintLv
+    [void]$sp.Children.Add($lvWrap)
+
+    # 档位说明 + 权限现实：这两句必须写，不然用户选了"重"却发现没清掉，会以为程序坏了
+    $isAdmin = $false
+    try { $isAdmin = [TP2.Deep]::IsAdmin() } catch { }
+    $lvNote = New-Object System.Windows.Controls.TextBlock
+    $lvNote.FontFamily = 'Microsoft YaHei UI'
+    $lvNote.FontSize = 10.5
+    $lvNote.Foreground = New-Brush $theme.muted
+    $lvNote.TextWrapping = 'Wrap'
+    $lvNote.Margin = '0,0,0,10'
+    $lvNote.Text = if ($isAdmin) {
+        '轻＝各进程把工作集交还系统；中＝再丢低优先待机列表；重＝加清已修改页与文件缓存（接下来几秒读盘会变慢）。当前是管理员，三档都能跑。'
+    } else {
+        '当前是普通账户：只有「轻」能跑，中、重会自动降级成轻并在历史里标出来。'
+    }
+    [void]$sp.Children.Add($lvNote)
+    # 普通账户时给一个能直接点的提权入口，而不是让用户自己去右键"以管理员身份运行"
+    if (-not $isAdmin) {
+        $lvUp = New-Object System.Windows.Controls.TextBlock
+        $lvUp.FontFamily = 'Microsoft YaHei UI'
+        $lvUp.FontSize = 10.5
+        $lvUp.Foreground = New-Brush $theme.accent
+        $lvUp.Cursor = 'Hand'
+        $lvUp.Margin = '0,-6,0,10'
+        $lvUp.Text = '→ 以管理员身份重启面板，三档全解锁'
+        $lvUp.Add_MouseLeftButtonUp({
+            if (Restart-AsAdmin) { $cw.Close() } else { $lvUp.Text = '提权被取消了，中、重仍会降级成轻。' }
+        }.GetNewClosure())
+        [void]$sp.Children.Add($lvUp)
+    }
+
+    # ---- 统计一行 ----
+    $st = Get-CleanStats
+    $statTxt = New-Object System.Windows.Controls.TextBlock
+    $statTxt.FontFamily = 'Microsoft YaHei UI'
+    $statTxt.FontSize = 10.5
+    $statTxt.Foreground = New-Brush $theme.faint
+    $statTxt.Margin = '0,0,0,6'
+    $statTxt.Text = if ($st.count -gt 0) {
+        ('累计 {0} 次 · 释放 {1:0.0} GB · 上次 {2}' -f $st.count, ($st.freedMB / 1024.0), $st.last)
+    } else { '还没有清理记录' }
+    [void]$sp.Children.Add($statTxt)
+
+    $foot = New-Object System.Windows.Controls.Grid
+    $foot.Margin = '0,6,0,0'
+    $f0 = New-Object System.Windows.Controls.ColumnDefinition; $f0.Width = '*'
+    $f1 = New-Object System.Windows.Controls.ColumnDefinition; $f1.Width = 'Auto'
+    [void]$foot.ColumnDefinitions.Add($f0)
+    [void]$foot.ColumnDefinitions.Add($f1)
+
+    $links = New-Object System.Windows.Controls.StackPanel
+    $links.Orientation = 'Horizontal'
+    $links.VerticalAlignment = 'Center'
+    [System.Windows.Controls.Grid]::SetColumn($links, 0)
+    [void]$foot.Children.Add($links)
+
+    $mkLink = {
+        param([string]$Text, [scriptblock]$Act)
+        $lk = New-Object System.Windows.Controls.TextBlock
+        $lk.Text = $Text
+        $lk.FontFamily = 'Microsoft YaHei UI'
+        $lk.FontSize = 11
+        $lk.Foreground = New-Brush $theme.muted
+        $lk.Cursor = 'Hand'
+        $lk.Margin = '0,0,14,0'
+        $lk.Tag = 'noDrag'
+        $lk.Add_MouseLeftButtonUp($Act)
+        [void]$links.Children.Add($lk)
+        return $lk
+    }
+    $actTest = {
+        # 用当前界面上选中的档位跑一次，不必先保存：选完就能试
+        $lvNow = 'light'
+        foreach ($k in $lvBoxes.Keys) { if ($lvBoxes[$k].Uid -eq 'sel') { $lvNow = [string]$k } }
+        Mark-CleanManual
+        if (Invoke-Boost -Level $lvNow) { Set-BoostNote '清理中' }
+        $cw.Close()
+    }.GetNewClosure()
+    [void](& $mkLink '试跑一次' $actTest)
+    $actLog = { $cw.Close(); Show-CleanLogWindow }.GetNewClosure()
+    [void](& $mkLink '清理历史…' $actLog)
+
+    $btns = New-Object System.Windows.Controls.StackPanel
+    $btns.Orientation = 'Horizontal'
+    [System.Windows.Controls.Grid]::SetColumn($btns, 1)
+    [void]$foot.Children.Add($btns)
+
+    $cancel = New-Object System.Windows.Controls.Border
+    $cancel.CornerRadius = '9'
+    $cancel.Padding = '16,7'
+    $cancel.Cursor = 'Hand'
+    $cancel.Tag = 'noDrag'
+    $ct = New-Object System.Windows.Controls.TextBlock
+    $ct.Text = '取消'
+    $ct.FontFamily = 'Microsoft YaHei UI'
+    $ct.FontSize = 12
+    $ct.Foreground = New-Brush $theme.muted
+    $cancel.Child = $ct
+    $cancel.Add_MouseLeftButtonUp({ $cw.Close() }.GetNewClosure())
+    [void]$btns.Children.Add($cancel)
+
+    $save = New-Object System.Windows.Controls.Border
+    $save.CornerRadius = '9'
+    $save.Padding = '18,7'
+    $save.Margin = '8,0,0,0'
+    $save.Background = New-Brush $theme.accent
+    $save.Cursor = 'Hand'
+    $save.Tag = 'noDrag'
+    $stx = New-Object System.Windows.Controls.TextBlock
+    $stx.Text = '保存并应用'
+    $stx.FontFamily = 'Microsoft YaHei UI'
+    $stx.FontSize = 12
+    $stx.Foreground = New-Brush '#FFFFFF'
+    $save.Child = $stx
+    $save.Add_MouseLeftButtonUp({
+        try {
+            $iv = [int]$tbInt.Text
+            $th = [int]$tbThr.Text
+            $cd = [int]$tbCool.Text
+            if ($iv -lt 0) { $iv = 0 }
+            if ($iv -gt 1440) { $iv = 1440 }
+            if ($th -lt 0) { $th = 0 }
+            if ($th -gt 0) { $th = [Math]::Max(50, [Math]::Min(98, $th)) }
+            $cd = [Math]::Max(30, [Math]::Min(3600, $cd))
+
+            $raw = [IO.File]::ReadAllText($cfgPath, [Text.Encoding]::UTF8) | ConvertFrom-Json
+            # 从控件的 Uid 取当前选择；$script: 在闭包里读不到
+            $lvPick = 'light'
+            foreach ($k in $lvBoxes.Keys) { if ($lvBoxes[$k].Uid -eq 'sel') { $lvPick = [string]$k } }
+            $ac = [ordered]@{
+                enabled     = [bool]($pill.Uid -eq 'on')
+                intervalMin = [int]$iv
+                threshold   = [int]$th
+                cooldownSec = [int]$cd
+                level       = $lvPick
+                logKeep     = [int]$keepNow
+            }
+            $raw | Add-Member -NotePropertyName autoclean -NotePropertyValue ([pscustomobject]$ac) -Force
+            [IO.File]::WriteAllText($cfgPath, ($raw | ConvertTo-Json -Depth 10), (New-Object Text.UTF8Encoding $false))
+            # 立刻生效，不必重启面板
+            Apply-AutoCfg ([bool]$ac.enabled) ([int]$ac.intervalMin) ([int]$ac.threshold) ([int]$ac.cooldownSec) ([string]$ac.level)
+            Write-Trace ('autoclean saved: ' + ($ac | ConvertTo-Json -Compress))
+        } catch {
+            Write-Trace ('autoclean save failed: ' + $_.Exception.Message)
+        }
+        $cw.Close()
+    }.GetNewClosure())
+    [void]$btns.Children.Add($save)
+
+    [void]$sp.Children.Add($foot)
+
+    $card.Add_MouseLeftButtonDown({ param($s, $e) try { $cw.DragMove() } catch { } }.GetNewClosure())
+    $cw.Add_PreviewKeyDown({ param($s, $e) if ($e.Key -eq 'Escape') { $cw.Close(); $e.Handled = $true } }.GetNewClosure())
+
+    if ($env:TP_SHOT) {
+        $cw.Add_ContentRendered({
+            try {
+                $cw.UpdateLayout()
+                $pw = [int][math]::Round($cw.ActualWidth * 2)
+                $ph = [int][math]::Round($cw.ActualHeight * 2)
+                $rtb = New-Object System.Windows.Media.Imaging.RenderTargetBitmap($pw, $ph, 192, 192, [System.Windows.Media.PixelFormats]::Pbgra32)
+                $rtb.Render($cw)
+                $enc = New-Object System.Windows.Media.Imaging.PngBitmapEncoder
+                $enc.Frames.Add([System.Windows.Media.Imaging.BitmapFrame]::Create($rtb))
+                $fs = [IO.File]::Open($env:TP_SHOT, [IO.FileMode]::Create)
+                $enc.Save($fs); $fs.Close()
+                Write-Trace ('cleanshot -> ' + $env:TP_SHOT)
+            } catch { Write-Trace ('cleanshot error: ' + $_.Exception.Message) }
+        }.GetNewClosure())
+    }
+
+    [void]$cw.ShowDialog()
+}
+
+# 清理历史窗：最新在上。列是时间 / 触发 / 档位 / 释放 / 进程 / 耗时。
+function Show-CleanLogWindow {
+    $lw = New-Object System.Windows.Window
+    $lw.WindowStyle = 'None'
+    $lw.AllowsTransparency = $true
+    $lw.Background = 'Transparent'
+    $lw.Width = 560
+    $lw.Height = 430
+    $lw.WindowStartupLocation = 'CenterScreen'
+    $lw.Topmost = $true
+    $lw.ShowInTaskbar = $false
+
+    $card = New-Object System.Windows.Controls.Border
+    $card.CornerRadius = '16'
+    $card.Background = New-Brush $theme.background
+    $card.BorderBrush = New-Brush $theme.border
+    $card.BorderThickness = '1'
+    $card.Padding = '22,18,22,16'
+    $lw.Content = $card
+
+    $sp = New-Object System.Windows.Controls.StackPanel
+    $card.Child = $sp
+
+    $items = @(Read-CleanLog | ForEach-Object { $_ })
+    $st = Get-CleanStats
+
+    $title = New-Object System.Windows.Controls.TextBlock
+    $title.Text = '清理历史'
+    $title.FontFamily = 'Microsoft YaHei UI'
+    $title.FontSize = 17
+    $title.FontWeight = 'SemiBold'
+    $title.Foreground = New-Brush $theme.text
+    [void]$sp.Children.Add($title)
+
+    $sub = New-Object System.Windows.Controls.TextBlock
+    $sub.FontFamily = 'Microsoft YaHei UI'
+    $sub.FontSize = 11
+    $sub.Foreground = New-Brush $theme.muted
+    $sub.Margin = '0,6,0,12'
+    $sub.TextWrapping = 'Wrap'
+    $sub.Text = ('一共 {0} 次，累计释放 {1:0.0} GB。最新的在最上面；「中/重」标了灰说明当时没拿到管理员，降级跑了。' -f $st.count, ($st.freedMB / 1024.0))
+    [void]$sp.Children.Add($sub)
+
+    # 表头
+    $head = New-Object System.Windows.Controls.Grid
+    $head.Margin = '0,0,0,4'
+    $hdW = @(164, 60, 46, 82, 56, 56)
+    foreach ($w in $hdW) {
+        $cd = New-Object System.Windows.Controls.ColumnDefinition; $cd.Width = [System.Windows.GridLength]::new($w)
+        [void]$head.ColumnDefinitions.Add($cd)
+    }
+    $hdTxt = @('时间', '触发', '档位', '释放', '进程', '耗时')
+    for ($i = 0; $i -lt $hdTxt.Count; $i++) {
+        $t = New-Object System.Windows.Controls.TextBlock
+        $t.Text = $hdTxt[$i]
+        $t.FontFamily = 'Microsoft YaHei UI'
+        $t.FontSize = 10.5
+        $t.Foreground = New-Brush $theme.faint
+        [System.Windows.Controls.Grid]::SetColumn($t, $i)
+        [void]$head.Children.Add($t)
+    }
+    [void]$sp.Children.Add($head)
+
+    $sep = New-Object System.Windows.Controls.Border
+    $sep.Height = '1'
+    $sep.Background = New-Brush $theme.border
+    $sep.Margin = '0,0,0,6'
+    [void]$sp.Children.Add($sep)
+
+    $sv = New-Object System.Windows.Controls.ScrollViewer
+    $sv.Height = 250
+    $sv.VerticalScrollBarVisibility = 'Auto'
+    $sv.HorizontalScrollBarVisibility = 'Disabled'
+    [void]$sp.Children.Add($sv)
+
+    $list = New-Object System.Windows.Controls.StackPanel
+    $sv.Content = $list
+
+    if ($items.Count -eq 0) {
+        $empty = New-Object System.Windows.Controls.TextBlock
+        $empty.Text = '还没有记录。在胶囊右键点「立即加速」，或者到「自动清理」里设个阈值，这里就会有账。'
+        $empty.FontFamily = 'Microsoft YaHei UI'
+        $empty.FontSize = 11.5
+        $empty.Foreground = New-Brush $theme.faint
+        $empty.TextWrapping = 'Wrap'
+        $empty.Margin = '0,20,0,0'
+        [void]$list.Children.Add($empty)
+    } else {
+        # 从后往前铺：数组是按时间正序存的，最上面要最新的
+        for ($i = $items.Count - 1; $i -ge 0; $i--) {
+            $it = $items[$i]
+            $row = New-Object System.Windows.Controls.Grid
+            $row.Margin = '0,0,0,3'
+            foreach ($w in $hdW) {
+                $cd = New-Object System.Windows.Controls.ColumnDefinition; $cd.Width = [System.Windows.GridLength]::new($w)
+                [void]$row.ColumnDefinitions.Add($cd)
+            }
+            $kName = switch ($it.k) {
+                'mem'    { '内存过线' }
+                'timer'  { '到点' }
+                'manual' { '手动' }
+                default  { [string]$it.k }
+            }
+            $lvName = switch ($it.lv) {
+                'light'  { '轻' }
+                'medium' { '中' }
+                'heavy'  { '重' }
+                default  { [string]$it.lv }
+            }
+            $cells = @(
+                [string]$it.t
+                $kName
+                $lvName
+                ('{0} MB' -f $it.freed)
+                ('{0} 个' -f $it.hit)
+                ('{0} ms' -f $it.ms)
+            )
+            for ($c = 0; $c -lt $cells.Count; $c++) {
+                $t = New-Object System.Windows.Controls.TextBlock
+                $t.Text = $cells[$c]
+                $t.FontFamily = 'Consolas'
+                $t.FontSize = 11
+                $t.Foreground = New-Brush $theme.text
+                if ($c -eq 0) { $t.Foreground = New-Brush $theme.muted }
+                if ($c -eq 3) { $t.Foreground = New-Brush '#2FD4A0' }
+                [System.Windows.Controls.Grid]::SetColumn($t, $c)
+                [void]$row.Children.Add($t)
+            }
+            [void]$list.Children.Add($row)
+        }
+    }
+
+    $foot = New-Object System.Windows.Controls.Grid
+    $foot.Margin = '0,10,0,0'
+    $g0 = New-Object System.Windows.Controls.ColumnDefinition; $g0.Width = '*'
+    $g1 = New-Object System.Windows.Controls.ColumnDefinition; $g1.Width = 'Auto'
+    [void]$foot.ColumnDefinitions.Add($g0)
+    [void]$foot.ColumnDefinitions.Add($g1)
+
+    $clr = New-Object System.Windows.Controls.TextBlock
+    $clr.Text = '清空历史'
+    $clr.FontFamily = 'Microsoft YaHei UI'
+    $clr.FontSize = 11
+    $clr.Foreground = New-Brush $theme.danger
+    $clr.Cursor = 'Hand'
+    $clr.VerticalAlignment = 'Center'
+    $clr.Tag = 'noDrag'
+    [System.Windows.Controls.Grid]::SetColumn($clr, 0)
+    [void]$foot.Children.Add($clr)
+
+    $close = New-Object System.Windows.Controls.Border
+    $close.CornerRadius = '9'
+    $close.Padding = '20,7'
+    $close.Cursor = 'Hand'
+    $close.Background = New-Brush $theme.accent
+    $close.Tag = 'noDrag'
+    $clt = New-Object System.Windows.Controls.TextBlock
+    $clt.Text = '关闭'
+    $clt.FontFamily = 'Microsoft YaHei UI'
+    $clt.FontSize = 12
+    $clt.Foreground = New-Brush '#FFFFFF'
+    $close.Child = $clt
+    [System.Windows.Controls.Grid]::SetColumn($close, 1)
+    [void]$foot.Children.Add($close)
+    $close.Add_MouseLeftButtonUp({ $lw.Close() }.GetNewClosure())
+    $clr.Add_MouseLeftButtonUp({
+        try {
+            $script:cleanLog = New-Object System.Collections.ArrayList
+            [IO.File]::WriteAllText($script:cleanLogPath, '{"ver":1,"items":[]}', (New-Object Text.UTF8Encoding $false))
+        } catch { }
+        $lw.Close()
+    }.GetNewClosure())
+
+    [void]$sp.Children.Add($foot)
+
+    $card.Add_MouseLeftButtonDown({ param($s, $e) try { $lw.DragMove() } catch { } }.GetNewClosure())
+    $lw.Add_PreviewKeyDown({ param($s, $e) if ($e.Key -eq 'Escape') { $lw.Close(); $e.Handled = $true } }.GetNewClosure())
+
+    if ($env:TP_SHOT) {
+        $lw.Add_ContentRendered({
+            try {
+                $lw.UpdateLayout()
+                $pw = [int][math]::Round($lw.ActualWidth * 2)
+                $ph = [int][math]::Round($lw.ActualHeight * 2)
+                $rtb = New-Object System.Windows.Media.Imaging.RenderTargetBitmap($pw, $ph, 192, 192, [System.Windows.Media.PixelFormats]::Pbgra32)
+                $rtb.Render($lw)
+                $enc = New-Object System.Windows.Media.Imaging.PngBitmapEncoder
+                $enc.Frames.Add([System.Windows.Media.Imaging.BitmapFrame]::Create($rtb))
+                $fs = [IO.File]::Open($env:TP_SHOT, [IO.FileMode]::Create)
+                $enc.Save($fs); $fs.Close()
+                Write-Trace ('cleanlogshot -> ' + $env:TP_SHOT)
+            } catch { Write-Trace ('cleanlogshot error: ' + $_.Exception.Message) }
+        }.GetNewClosure())
+    }
+
+    [void]$lw.ShowDialog()
+}
+
 # ---------------------------------------------------------------- 流量历史
 # 这是 TrafficMonitor 里 history_traffic.dat 那一块。它按天攒、按周看，
 # 还能在线性/对数之间切——对数是为了让"某一天特别大"不把其余的天压成一条线。
@@ -4838,21 +5675,99 @@ function Get-MemPercent {
 # 代价是进程下次访问时缺页重读，所以只在内存真紧张时动手，并且带冷却。
 $script:boostLast   = [DateTime]::MinValue
 $script:boostBusy   = $false
+$script:boostLevel  = 'light'
 $script:boostNote   = ''
 $script:boostNoteAt = [DateTime]::MinValue
 
 # 跳过名单在 TP2.Boost 里（C# 端判断），这里只留状态位
 
 function Invoke-Boost {
-    param([switch]$Auto)
+    param([switch]$Auto, [string]$Level = '')
     if (-not $script:nativeOk) { return $false }
     if ($script:boostBusy) { return $false }
     # 真正的循环在 TP2.Boost 的后台线程里，这里只负责发车，绝不阻塞界面
     if ([TP2.Boost]::Running) { return $false }
+    $lv = if ($Level) { $Level } else { $script:autoLevel }
+    if (@('light', 'medium', 'heavy') -notcontains $lv) { $lv = 'light' }
+    [TP2.Boost]::Level = $lv
+    $script:boostLevel = $lv
     $script:boostBusy = $true
     [TP2.Boost]::RunAsync()
-    Write-Trace ('boost: start auto={0}' -f [bool]$Auto)
+    Write-Trace ('boost: start auto={0} level={1}' -f [bool]$Auto, $lv)
     return $true
+}
+
+# ---------------------------------------------------------------- 清理历史
+# 对应 Mem Reduct 的 History.txt：每次清完记一条，含触发方式、档位、释放量、
+# 命中进程数和耗时。落成同目录的 memclean.json，条数上限由 autoclean.logKeep 管。
+$script:cleanLogPath = Join-Path $configRoot 'memclean.json'
+$script:cleanLog = $null
+
+function Read-CleanLog {
+    # 逗号不能省：直接 return 一个 ArrayList 会被管道展开成固定大小的 Object[]，
+    # 调用方再 .Add() 就报「集合的大小是固定的」。
+    if ($null -ne $script:cleanLog) { return ,$script:cleanLog }
+    $list = New-Object System.Collections.ArrayList
+    try {
+        if (Test-Path -LiteralPath $script:cleanLogPath) {
+            $j = [IO.File]::ReadAllText($script:cleanLogPath, [Text.Encoding]::UTF8) | ConvertFrom-Json
+            foreach ($it in @($j.items)) {
+                if ($null -eq $it) { continue }
+                [void]$list.Add([pscustomobject]@{
+                    t     = [string]$it.t
+                    k     = [string]$it.k
+                    lv    = [string]$it.lv
+                    freed = [int]$it.freed
+                    hit   = [int]$it.hit
+                    ms    = [int]$it.ms
+                })
+            }
+        }
+    } catch {
+        Write-Trace ('cleanlog read failed: ' + $_.Exception.Message)
+    }
+    $script:cleanLog = $list
+    return ,$list
+}
+
+function Save-CleanLog {
+    if ($null -eq $script:cleanLog) { return }
+    try {
+        # 按时间正序追加，超上限就从最老的开始削，文件不会无限长大
+        while ($script:cleanLog.Count -gt $script:autoLogKeep) { $script:cleanLog.RemoveAt(0) }
+        $o = [ordered]@{ ver = 1; items = @($script:cleanLog) }
+        [IO.File]::WriteAllText($script:cleanLogPath,
+            ($o | ConvertTo-Json -Depth 5),
+            (New-Object Text.UTF8Encoding $false))
+    } catch {
+        Write-Trace ('cleanlog save failed: ' + $_.Exception.Message)
+    }
+}
+
+function Add-CleanLog([string]$kind, [string]$level, [int]$freed, [int]$hit, [int]$ms) {
+    $list = Read-CleanLog
+    [void]$list.Add([pscustomobject]@{
+        t     = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
+        k     = $kind
+        lv    = $level
+        freed = $freed
+        hit   = $hit
+        ms    = $ms
+    })
+    Save-CleanLog
+}
+
+function Get-CleanStats {
+    $list = Read-CleanLog
+    $n = 0
+    $sum = [int64]0
+    $last = ''
+    foreach ($it in $list) {
+        $n++
+        if ($it.freed -gt 0) { $sum += [int64]$it.freed }
+        $last = $it.t
+    }
+    return [pscustomobject]@{ count = $n; freedMB = $sum; last = $last }
 }
 
 function Test-Warn([string]$key, [double]$value, [double]$limit) {
@@ -4888,12 +5803,22 @@ function Update-Stat {
         $script:boostBusy = $false
         $script:boostLast = Get-Date
         $freed = [int][TP2.Boost]::LastFreed
+        $hit   = [int][TP2.Boost]::LastHit
+        $ms    = [int][TP2.Boost]::LastMs
+        $step  = [int][TP2.Boost]::DeepStep
+        $lv    = [string]$script:boostLevel
+        if ([string]::IsNullOrEmpty($lv)) { $lv = 'light' }
+        # 触发方式是发车时记下的，收车时才知道该记成 auto 的"mem"还是"timer"
+        $kind = if ($script:autoWhy) { $script:autoWhy } else { 'manual' }
+        $script:autoWhy  = ''
+        $script:autoLast = Get-Date
+        if ($freed -ge 0 -or $hit -gt 0) { Add-CleanLog $kind $lv $freed $hit $ms }
         if ($freed -ge 0) {
             $script:boostNote = ('↓{0}MB' -f $freed)
             $script:boostNoteAt = Get-Date
             Write-Trace ('boost: island shows {0}' -f $script:boostNote)
         }
-        Write-Trace ('boost: done procs={0} freed={1}MB' -f [TP2.Boost]::LastHit, $freed)
+        Write-Trace ('boost: done kind={0} level={1} step={2} procs={3} freed={4}MB in {5}ms' -f $kind, $lv, $step, $hit, $freed, $ms)
     }
 
     $c = Get-CpuPercent
@@ -4910,11 +5835,23 @@ function Update-Stat {
     # 温度/频率/磁盘一次采完：三个都是常驻 PerformanceCounter，合计不到 1ms
     if ($script:nativeOk) { try { [TP2.Perf]::Sample() } catch { } }
 
-    # 自动加速：内存过阈值、冷却也过了，就自己动一次手。
+    # 自动清理：两条触发路，谁先到算谁——
+    #   1) 内存压过阈值（阈值填 0 表示不走这条）
+    #   2) 距上次清理到了设定间隔（间隔填 0 表示不定时）
+    # 两条都要过冷却。冷却卡在"上一次清理"上而不是各自的计时器上：
+    # 内存长期在高位时，按间隔算的计时器可能刚重置就被阈值这条又踢一次，白清。
     # 这一步放在「系统占用」的显示判断之前——关掉数字显示只影响胶囊外观，
-    # 加速是独立的一档，照样工作。
-    if ($script:featBoost -and -not $script:boostBusy -and $m -ge $script:boostThreshold) {
-        if (((Get-Date) - $script:boostLast).TotalSeconds -ge $script:boostCooldown) {
+    # 清理是独立的一档，照样工作。
+    if ($script:featBoost -and -not $script:boostBusy -and $script:autoEnabled) {
+        $why = ''
+        if ($script:autoThreshold -gt 0 -and $m -ge $script:autoThreshold) {
+            $why = 'mem'
+        } elseif ($script:autoIntervalMin -gt 0 -and
+                  ((Get-Date) - $script:autoLast).TotalMinutes -ge $script:autoIntervalMin) {
+            $why = 'timer'
+        }
+        if ($why -and ((Get-Date) - $script:boostLast).TotalSeconds -ge $script:autoCooldown) {
+            $script:autoWhy = $why
             [void](Invoke-Boost -Auto)
         }
     }
@@ -5191,6 +6128,26 @@ $win.Add_ContentRendered({
         Write-Trace ('winkey: watcher started tray=0x{0:X}' -f $script:trayHwnd.ToInt64())
     }
     Write-WindowPos
+    # 贴任务栏模式：先按当前任务栏位置摆好，再起一秒一次的跟随
+    if ($script:dockMode -eq 'taskbar') {
+        Update-IslandDock -Force
+        $script:dockTimer.Start()
+        Write-Trace ('dock: follow started anchor={0}' -f $script:dockAnchor)
+    }
+    # 调试用：设 TP_SHOWCLEAN=1 启动时直接弹自动清理窗
+    if ($env:TP_SHOWCLEAN) {
+        $win.Dispatcher.BeginInvoke([Action]{
+            try { Show-CleanWindow } catch {
+                Write-Trace ('cleanwin error: ' + $_.Exception.Message + ' @ ' + $_.ScriptStackTrace)
+            }
+        }, [System.Windows.Threading.DispatcherPriority]::Background) | Out-Null
+    }
+    # 调试用：设 TP_SHOWCLEANLOG=1 启动时直接弹清理历史窗
+    if ($env:TP_SHOWCLEANLOG) {
+        $win.Dispatcher.BeginInvoke([Action]{
+            try { Show-CleanLogWindow } catch { Write-Trace ('cleanlog error: ' + $_.Exception.Message) }
+        }, [System.Windows.Threading.DispatcherPriority]::Background) | Out-Null
+    }
     # 调试用：设 TP_SHOWFEAT=1 启动时直接弹出功能窗，方便截图核对
     if ($env:TP_SHOWFEAT) {
         $win.Dispatcher.BeginInvoke([Action]{

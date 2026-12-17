@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
@@ -15,8 +15,8 @@ using System.Windows.Forms;
 [assembly: AssemblyDescription("零常驻的磁贴式工具启动器")]
 [assembly: AssemblyCompany("MedianiGray")]
 [assembly: AssemblyCopyright("MIT (c) 2026 MedianiGray")]
-[assembly: AssemblyVersion("1.11.0.0")]
-[assembly: AssemblyFileVersion("1.11.0.0")]
+[assembly: AssemblyVersion("1.12.0.0")]
+[assembly: AssemblyFileVersion("1.12.0.0")]
 
 internal static class Launcher
 {
@@ -47,6 +47,25 @@ internal static class Launcher
         try { SetProcessDPIAware(); }
         catch { }
 
+        // 已经有一份在跑就立刻退，不弹过场动画：
+        // 面板自己也会抢同名锁（拿不到就退），这里先探一次是为了不让用户
+        // 双击第二次时先看到一屏"正在启动"、几十秒后才发现什么都没发生。
+        try
+        {
+            bool free;
+            using (var probe = new Mutex(false, "Local\\ToolsPanelSingleInstance"))
+            {
+                free = probe.WaitOne(0);
+                if (free) probe.ReleaseMutex();
+            }
+            if (!free)
+            {
+                Log("another instance is running, exit");
+                return;
+            }
+        }
+        catch (Exception ex) { Log("mutex probe failed " + ex.Message); }
+
         // 事件名带进程号：上一次实例遗留的“已就绪”事件会让新窗口刚出来就把动画关掉
         string readyName = "Local\\ToolsPanelReady_" + Process.GetCurrentProcess().Id;
         EventWaitHandle ready = null;
@@ -70,7 +89,7 @@ internal static class Launcher
         {
             try
             {
-                int limit = 10000;
+                int limit = 45000;
                 int elapsed = 0;
                 while (elapsed < limit)
                 {

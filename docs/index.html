@@ -218,7 +218,7 @@
       就长开成一屏分类图标；敲几个字或按方向键就开工具。分组、改名、排序、配色、磁贴大小，全在面板里改。
     </p>
     <div class="cta">
-      <a class="btn primary" href="https://github.com/MedianiGray/tools-panel/releases/latest">下载 exe（单文件 · 174 KB）</a>
+      <a class="btn primary" href="https://github.com/MedianiGray/tools-panel/releases/latest">下载 exe（单文件 · 175 KB）</a>
       <a class="btn line" href="https://github.com/MedianiGray/tools-panel/archive/refs/heads/main.zip">下载 ZIP 源码</a>
       <a class="btn line" href="https://github.com/MedianiGray/tools-panel" target="_blank" rel="noopener">看源码</a>
     </div>
@@ -246,13 +246,13 @@
     </figure>
 
     <figure class="shot" style="margin-top:26px">
-      <img src="img/features.png" alt="功能开关窗：屏幕边缘隐藏、收起态显示时间、系统占用、全局热键、Win 键伴生、开机自启六个独立开关" loading="lazy">
-      <figcaption>右键胶囊 →「功能开关…」：六项各管一件事，关掉哪项就少哪一项</figcaption>
+      <img src="img/features.png" alt="功能开关窗：屏幕边缘隐藏、收起态显示时间、系统占用、全局热键、Win 键伴生、系统切换、开机自启七个独立开关" loading="lazy">
+      <figcaption>右键胶囊 →「功能开关…」：七项各管一件事，关掉哪项就少哪一项</figcaption>
     </figure>
 
     <ul class="bullets" style="margin-top:22px">
       <li><b>屏幕边缘隐藏</b>：鼠标离开 0.9 秒就整条沉下去，屏幕上只剩一条 6px 的细边；鼠标碰到屏幕顶边立刻滑回来。不让一条常驻横条一直占着注意力。</li>
-      <li><b>功能可拆可合</b>：边缘隐藏、收起态时钟、系统占用、全局热键、Win 键伴生、开机自启各有一个开关，右键胶囊进「功能开关…」勾选。六个全关，它就退化成一只普通磁贴启动器。</li>
+      <li><b>功能可拆可合</b>：边缘隐藏、收起态时钟、系统占用、全局热键、Win 键伴生、系统切换、开机自启各有一个开关，右键胶囊进「功能开关…」勾选。七个全关，它就退化成一只普通磁贴启动器。</li>
       <li><b>全局热键</b>：<kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Space</kbd> 任何窗口下都能唤起；能抢到的话再额外绑一个 <kbd>Win</kbd>+<kbd>`</kbd>，两个同时有效。</li>
       <li><b>失焦自动收起</b>：点了别的窗口就缩回胶囊；编辑中、右键菜单开着、刚点完工具这几种情况不会误收。</li>
       <li><b>退出在胶囊上</b>：面板右上角的 <kbd>×</kbd> 是「收回」，要真的结束进程，右键胶囊选「退出工具面板」。</li>
@@ -437,7 +437,7 @@
 
     <details open>
       <summary>为什么是 PowerShell + WPF，而不是别的语言？</summary>
-      <p>面板本身就是几万个 WPF 对象，用 C# 重写收益不大，反而要多一套构建链。所以保留 PowerShell 写界面，另配一个 174 KB 的 C# 外壳把脚本内嵌成单文件 exe：双击即用、带图标、配置就在旁边。要改代码仍可直接跑 <code>panel.ps1</code>，两种形态同一份脚本。</p>
+      <p>面板本身就是几万个 WPF 对象，用 C# 重写收益不大，反而要多一套构建链。所以保留 PowerShell 写界面，另配一个 175 KB 的 C# 外壳把脚本内嵌成单文件 exe：双击即用、带图标、配置就在旁边。要改代码仍可直接跑 <code>panel.ps1</code>，两种形态同一份脚本。</p>
     </details>
     <details>
       <summary>保存之后为什么窗口闪一下？</summary>

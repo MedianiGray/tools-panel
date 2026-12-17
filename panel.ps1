@@ -56,7 +56,7 @@ function New-DefaultConfig {
             autostart = $false   # 开机自启（写 HKCU\...\Run）
             winkey    = $true    # Win 键伴生：按一下 Win，面板贴到开始菜单右边一起出现
             monitor   = $true    # 胶囊上显示 CPU / 内存占用
-            sysswitch = $true    # 系统切换：多系统清单 + Win11 兼容体检 + 引导项切换
+            sysswitch = $true    # 系统切换：整套桌面外观在 Win11/10/8.1/7/XP 之间换，换前留底
         }
         # Win 键伴生：开始菜单宽度、和面板之间留的缝、开始菜单之外再给面板留多少边
         winmode     = [ordered]@{ menuWidth = 640; gap = 16; margin = 24 }
@@ -2303,7 +2303,7 @@ $featMeta = @(
     [pscustomobject]@{ Key = 'monitor';   Label = '系统占用';     Desc = '胶囊上显示 CPU 与内存占用，过 80% 转红；3 秒采一次' }
     [pscustomobject]@{ Key = 'hotkey';    Label = '全局热键';     Desc = 'Ctrl + Alt + Space，任意窗口下都能唤起或收起' }
     [pscustomobject]@{ Key = 'winkey';    Label = 'Win 键伴生';   Desc = '按一下 Win，面板贴到开始菜单右边一起出现；开始菜单收走它也跟着收' }
-    [pscustomobject]@{ Key = 'sysswitch'; Label = '系统切换';     Desc = '胶囊右键多一项「系统切换」：本机几套系统、Win11 能不能装、下次启动进哪个' }
+    [pscustomobject]@{ Key = 'sysswitch'; Label = '系统切换';     Desc = '胶囊右键多一项「系统切换」：强调色、明暗、任务栏、壁纸整套换，换前自动留底' }
     [pscustomobject]@{ Key = 'autostart'; Label = '开机自启';     Desc = '登录后自动起来一枚胶囊，写 HKCU 的 Run 项，随时可关' }
 )
 $script:toggleRefs = @{}
@@ -2545,6 +2545,25 @@ function Show-FeatureWindow {
         try { $fw.Activate() | Out-Null; $fw.Focus() | Out-Null } catch { }
         Write-Trace ('featwin shown {0}x{1} at {2},{3}' -f $fw.ActualWidth, $fw.ActualHeight, $fw.Left, $fw.Top)
         Write-Trace ('featwin refs={0} draft={1}' -f $script:toggleRefs.Count, $script:featDraft.Count)
+        # 调试用：设 TP_SHOT=<png 路径> 时把功能窗按 2 倍渲染成图再关窗退出。
+        # 走 RenderTargetBitmap 而不是截屏：WPF 自己画自己的视觉树，不依赖窗口站在哪个会话、
+        # 也不会被别的窗口压住 —— PrintWindow 在这台机器上随机抓不到东西就是这个原因。
+        if ($env:TP_SHOT) {
+            try {
+                $fw.UpdateLayout()
+                $pw = [int][math]::Round($fw.ActualWidth * 2)
+                $ph = [int][math]::Round($fw.ActualHeight * 2)
+                $rtb = [System.Windows.Media.Imaging.RenderTargetBitmap]::new($pw, $ph, 192, 192, [System.Windows.Media.PixelFormats]::Pbgra32)
+                $rtb.Render($fw)
+                $enc = [System.Windows.Media.Imaging.PngBitmapEncoder]::new()
+                $enc.Frames.Add([System.Windows.Media.Imaging.BitmapFrame]::Create($rtb))
+                $fs = [System.IO.File]::Open($env:TP_SHOT, [System.IO.FileMode]::Create)
+                $enc.Save($fs)
+                $fs.Close()
+                Write-Trace ('shot -> {0} {1}x{2}' -f $env:TP_SHOT, $pw, $ph)
+            } catch { Write-Trace ('shot failed: ' + $_.Exception.Message) }
+            $fw.Close()
+        }
     })
     [void]$fw.ShowDialog()
 }

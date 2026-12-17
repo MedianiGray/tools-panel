@@ -13,7 +13,7 @@
 
 顶部的胶囊（收起态，开着实时网速时就是这样，`↓35K ↑19K` 是本机 1 秒内的真实读数）：
 
-![island](screenshots/island-1.11.png)
+![island](screenshots/island-1.12.png)
 
 双击后的第一帧（0.3 秒内出现，面板画好自动淡出）：
 

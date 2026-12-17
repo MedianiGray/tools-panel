@@ -24,7 +24,7 @@ $here = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvoca
 # 设了 TOOLSPANEL_HOME 就以它为准；直接跑脚本时该变量为空，行为与原来一致。
 $configRoot = if ($env:TOOLSPANEL_HOME) { $env:TOOLSPANEL_HOME } else { $here }
 $cfgPath = Join-Path $configRoot 'config.json'
-$script:version = '1.6.0'
+$script:version = '1.7.0'
 # 保存后自动重启时置 true，避免关窗回调把「正在退出」误当成用户拖过窗口
 $script:restarting = $false
 
@@ -56,6 +56,7 @@ function New-DefaultConfig {
             autostart = $false   # 开机自启（写 HKCU\...\Run）
             winkey    = $true    # Win 键伴生：按一下 Win，面板贴到开始菜单右边一起出现
             monitor   = $true    # 胶囊上显示 CPU / 内存占用
+            sysswitch = $true    # 系统切换：多系统清单 + Win11 兼容体检 + 引导项切换
         }
         # Win 键伴生：开始菜单宽度、和面板之间留的缝、开始菜单之外再给面板留多少边
         winmode     = [ordered]@{ menuWidth = 640; gap = 16; margin = 24 }
@@ -156,6 +157,7 @@ $script:featHotkey    = Get-Feat 'hotkey'    $true
 $script:featAutostart = Get-Feat 'autostart' $false
 $script:featWinkey    = Get-Feat 'winkey'    $true
 $script:featMonitor   = Get-Feat 'monitor'   $true
+$script:featSysswitch = Get-Feat 'sysswitch' $true
 
 $winmCfg = $cfg.winmode
 if ($null -eq $winmCfg) { $winmCfg = [pscustomobject]@{ menuWidth = 640; gap = 16; margin = 24 } }
@@ -2276,6 +2278,12 @@ $miFeatures.Header = '功能开关…'
 $miFeatures.Template = $miTpl
 [void]$islandCtx.Items.Insert(1, $miFeatures)
 
+# 系统切换是独立一档功能：关掉这个开关，菜单里连这一项都不出现。
+$miSystems = New-Object System.Windows.Controls.MenuItem
+$miSystems.Header = '系统切换…'
+$miSystems.Template = $miTpl
+if ($script:featSysswitch) { [void]$islandCtx.Items.Insert(1, $miSystems) }
+
 # ---------------------------------------------------------------- 功能开关
 # 每一项都能单独关掉，关掉就等于这个功能不存在：
 # 只留工具面板本体、其余全关，它就只是一个普通的磁贴启动器。
@@ -2286,6 +2294,7 @@ $script:featDraft = [ordered]@{
     autostart = $script:featAutostart
     winkey    = $script:featWinkey
     monitor   = $script:featMonitor
+    sysswitch = $script:featSysswitch
 }
 
 $featMeta = @(
@@ -2294,6 +2303,7 @@ $featMeta = @(
     [pscustomobject]@{ Key = 'monitor';   Label = '系统占用';     Desc = '胶囊上显示 CPU 与内存占用，过 80% 转红；3 秒采一次' }
     [pscustomobject]@{ Key = 'hotkey';    Label = '全局热键';     Desc = 'Ctrl + Alt + Space，任意窗口下都能唤起或收起' }
     [pscustomobject]@{ Key = 'winkey';    Label = 'Win 键伴生';   Desc = '按一下 Win，面板贴到开始菜单右边一起出现；开始菜单收走它也跟着收' }
+    [pscustomobject]@{ Key = 'sysswitch'; Label = '系统切换';     Desc = '胶囊右键多一项「系统切换」：本机几套系统、Win11 能不能装、下次启动进哪个' }
     [pscustomobject]@{ Key = 'autostart'; Label = '开机自启';     Desc = '登录后自动起来一枚胶囊，写 HKCU 的 Run 项，随时可关' }
 )
 $script:toggleRefs = @{}
@@ -2502,7 +2512,7 @@ function Show-FeatureWindow {
         try {
             $raw = [IO.File]::ReadAllText($cfgPath, [Text.Encoding]::UTF8) | ConvertFrom-Json
             $featObj = [ordered]@{}
-            foreach ($k in @('autohide', 'clock', 'monitor', 'hotkey', 'winkey', 'autostart')) {
+            foreach ($k in @('autohide', 'clock', 'monitor', 'hotkey', 'winkey', 'sysswitch', 'autostart')) {
                 $featObj[$k] = [bool]$script:featDraft[$k]
             }
             $raw | Add-Member -NotePropertyName features -NotePropertyValue ([pscustomobject]$featObj) -Force
@@ -2539,6 +2549,533 @@ function Show-FeatureWindow {
     [void]$fw.ShowDialog()
 }
 $miFeatures.Add_Click({ Show-FeatureWindow })
+
+# ---------------------------------------------------------------- 系统切换
+# 不是多系统启动，也不是在别的分区再装一套。是同一条 Windows 换外壳：
+# 壁纸、强调色、明暗、任务栏形态、图标尺度、外壳主题，一起换。
+# 程序、文件、账户全程不搬 —— 所以不存在"另一套系统里文件打不开"这种事。
+#
+# 路子取自 winRust：它把任务栏、开始菜单、资源管理器、搜索、任务管理器用 Rust
+# 重写了一遍，自带 Win98 / Win7 两套复古皮肤，装完能在几套主题之间点着切。
+# 它的关键不是"快"，是"先存原值再改，随时能整个退回去"——这才是敢动系统外观的前提。
+
+$script:shellSnapPath = Join-Path $configRoot 'shell-snapshot.json'
+$script:shellWallDir  = Join-Path $configRoot 'wallpapers'
+$script:shellWin      = $null
+
+if (-not ('TP3.Shell' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+namespace TP3 {
+    public static class Shell {
+        [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Auto)]
+        public static extern int SystemParametersInfo(int uAction, int uParam, string lpvParam, int fuWinIni);
+    }
+}
+'@
+}
+
+# 颜色一律按十六进制字符串存。Win10 的 ARGB 值都超过 int32 上限
+# （比如 C40078D4 = 3288365271），写成十进制常量在 PowerShell 里会直接溢出。
+function ConvertTo-U32([string]$hex) {
+    return [uint32]::Parse($hex.TrimStart('#'), [System.Globalization.NumberStyles]::HexNumber)
+}
+# 注册表 DWORD 读出来是 int32，颜色值基本都超过 int32 上限，
+# 直接 [uint32] 强转会抛"值太大"，而 Go 到 catch 里就是静默失败。
+# 负数补 2^32 转回无符号，这才是那个十六进制值的真身。
+function ConvertTo-U32Safe($v) {
+    if ($null -eq $v) { return [uint32]0 }
+    $x = [int64]$v
+    if ($x -lt 0) { $x += 4294967296 }
+    return [uint32]($x -band 0xFFFFFFFFL)
+}
+# 写回去时要逆向：> 2^31 的值折成负数 int32，SetValue 才会认。
+function ConvertTo-I32Wrap($v) {
+    $u = ConvertTo-U32Safe $v
+    if ($u -gt 2147483647) { return [int]($u - 4294967296) }
+    return [int]$u
+}
+function Get-ShellValue([string]$sub, [string]$name) {
+    $k = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($sub, $false)
+    if ($null -eq $k) { return $null }
+    $v = $k.GetValue($name)
+    $k.Close()
+    return $v
+}
+function Set-ShellValue([string]$sub, [string]$name, $val, $kind) {
+    $k = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($sub, $true)
+    if ($null -eq $k) { return $false }
+    $ok = $false
+    try {
+        if ($kind -eq [Microsoft.Win32.RegistryValueKind]::DWord) {
+            $k.SetValue($name, (ConvertTo-I32Wrap $val), $kind)
+        } else {
+            $k.SetValue($name, $val, $kind)
+        }
+        $ok = $true
+    } catch { $ok = $false }
+    $k.Close()
+    return $ok
+}
+
+# 五套配方。每套只描述"外观层"的参数，不碰任何系统文件、不碰引导。
+# Topbar 字段是 winRust 的皮肤名（它认 Normal / Windows 7 / Windows 98 等），没装就跳过。
+$script:shellProfiles = @(
+    [pscustomobject]@{
+        Id = 'win11'; Name = 'Windows 11'; Tag = '居中 · 圆角 · 冷蓝'
+        Accent = 'FF0078D4'; Color = 'C40078D4'; Light = $false
+        SmallIcons = $true; Topbar = 'Normal'; Wall = 'win11.png'; Chip = '#0078D4'
+        Gains = '居中任务栏、新式开始菜单、冷蓝强调色、深色基调'
+        Lacks = '圆角窗口与 Mica 材质要 DWM 合成，Win10 内核给不了；形态靠 winRust 任务栏补'
+    }
+    [pscustomobject]@{
+        Id = 'win10'; Name = 'Windows 10'; Tag = '原生 · 底部 · 深色'
+        Accent = 'FF4C8DFF'; Color = 'C44C8DFF'; Light = $false
+        SmallIcons = $false; Topbar = ''; Wall = 'win10.png'; Chip = '#4C8DFF'
+        Gains = '回到这台机器出厂的样子：左对齐任务栏、平直窗口'
+        Lacks = '无。这就是原生状态'
+    }
+    [pscustomobject]@{
+        Id = 'win81'; Name = 'Windows 8.1'; Tag = 'Metro · 纯色 · 冷钢蓝'
+        Accent = 'FF2B5797'; Color = 'C42B5797'; Light = $false
+        SmallIcons = $false; Topbar = ''; Wall = 'win81.png'; Chip = '#2B5797'
+        Gains = '深钢蓝、纯色背景、方角、扁平化，去掉一切圆润'
+        Lacks = '开始屏幕本身是 8.1 的 shell，Win10 换不掉；这里给的是配色与质感'
+    }
+    [pscustomobject]@{
+        Id = 'win7'; Name = 'Windows 7'; Tag = 'Aero · 玻璃 · 浅色'
+        Accent = 'FF3C9BE0'; Color = 'C43C9BE0'; Light = $true
+        SmallIcons = $false; Topbar = 'Windows 7'; Wall = 'win7.png'; Chip = '#3C9BE0'
+        Gains = 'Aero 蓝、浅色基调、玻璃感任务栏与开始菜单'
+        Lacks = '真玻璃要 DWM 逐像素合成，Win10 已移除；winRust 的 Win7 皮肤给的是形态与配色'
+    }
+    [pscustomobject]@{
+        Id = 'winxp'; Name = 'Windows XP'; Tag = 'Luna 蓝 · 方角 · 绿底'
+        Accent = 'FF245EDB'; Color = 'C4245EDB'; Light = $true
+        SmallIcons = $false; Topbar = ''; Wall = 'winxp.png'; Chip = '#245EDB'
+        Gains = 'Luna 蓝、浅色、方角、草地绿底，整体压回 2001 年'
+        Lacks = '橙色渐变开始按钮要重画图标资源，这一版没做'
+    }
+)
+
+# 读现状。整份存进快照，就是"还原"的全部依据 —— 不靠记忆、不靠猜默认值。
+function Get-ShellState {
+    $st = [ordered]@{}
+    $a = Get-ShellValue 'Software\Microsoft\Windows\DWM' 'AccentColor'
+    $c = Get-ShellValue 'Software\Microsoft\Windows\DWM' 'ColorizationColor'
+    $p = Get-ShellValue 'Software\Microsoft\Windows\DWM' 'ColorPrevalence'
+    $st.AccentColor          = if ($null -ne $a) { '{0:X8}' -f (ConvertTo-U32Safe $a) } else { '' }
+    $st.ColorizationColor    = if ($null -ne $c) { '{0:X8}' -f (ConvertTo-U32Safe $c) } else { '' }
+    $st.ColorPrevalence      = if ($null -ne $p) { [int]$p } else { 0 }
+    $st.AppsUseLightTheme    = [int](Get-ShellValue 'Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' 'AppsUseLightTheme')
+    $st.SystemUsesLightTheme = [int](Get-ShellValue 'Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' 'SystemUsesLightTheme')
+    $st.TaskbarSmallIcons    = [int](Get-ShellValue 'Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced' 'TaskbarSmallIcons')
+    $st.Wallpaper            = [string](Get-ShellValue 'Control Panel\Desktop' 'Wallpaper')
+    $st.Topbar               = ''
+    $sp = Join-Path $env:ProgramData 'WinRust\style.txt'
+    if (Test-Path -LiteralPath $sp) {
+        try { $st.Topbar = (Get-Content -LiteralPath $sp -Raw).Trim() } catch { }
+    }
+    return $st
+}
+
+function Save-ShellSnapshot {
+    try {
+        $st = Get-ShellState
+        # 只记路径不够：Windows 聚焦的壁纸是缓存在 IrisService 目录里的，
+        # 系统换图会把旧文件删掉，快照里那条路径过几天就指向空气。
+        # 所以当场把图本身复制一份，还原才有东西可用。
+        $srcWp = [string]$st.Wallpaper
+        if ($srcWp -and (Test-Path -LiteralPath $srcWp)) {
+            try {
+                # 备份放用户目录，不放 exe 旁边 —— 项目目录删了不该连带壁纸一起没
+                $bakDir = Join-Path $env:LOCALAPPDATA 'ToolsPanel'
+                if (-not (Test-Path -LiteralPath $bakDir)) {
+                    New-Item -ItemType Directory -Path $bakDir | Out-Null
+                }
+                $bak = Join-Path $bakDir 'wallpaper-original.png'
+                Copy-Item -LiteralPath $srcWp -Destination $bak -Force
+                $st.WallpaperBackup = $bak
+            } catch {
+                Write-Trace ('shell: wallpaper backup failed ' + $_.Exception.Message)
+            }
+        }
+        $st.SavedAt = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
+        [IO.File]::WriteAllText($script:shellSnapPath, ($st | ConvertTo-Json -Depth 4), (New-Object Text.UTF8Encoding $false))
+        Write-Trace 'shell: snapshot saved'
+    } catch {
+        Write-Trace ('shell: snapshot failed ' + $_.Exception.Message)
+    }
+}
+
+# 改 explorer 不会带走面板自己（面板是独立 WPF 进程），但桌面会闪一下，
+# 这是让任务栏重新读注册表最省事的办法，比挨个发 WM_SETTINGCHANGE 可靠。
+function Refresh-Explorer {
+    try {
+        $p = Get-Process explorer -ErrorAction SilentlyContinue
+        if ($p) { $p | Stop-Process -Force -ErrorAction SilentlyContinue }
+        Start-Sleep -Milliseconds 900
+        if (-not (Get-Process explorer -ErrorAction SilentlyContinue)) {
+            Start-Process explorer.exe -ErrorAction SilentlyContinue
+        }
+    } catch {
+        Write-Trace ('shell: explorer refresh failed ' + $_.Exception.Message)
+    }
+}
+
+function Invoke-ShellProfile([string]$id) {
+    $p = $script:shellProfiles | Where-Object { $_.Id -eq $id }
+    if ($null -eq $p) { return @() }
+
+    # 只在第一次切的时候存，之后来回切都以"最初那一次"为还原点，
+    # 不会出现切到 Win7 再存一次、结果把 Win7 当成原生状态。
+    if (-not (Test-Path -LiteralPath $script:shellSnapPath)) { Save-ShellSnapshot }
+
+    $log = New-Object System.Collections.Generic.List[string]
+    $D = [Microsoft.Win32.RegistryValueKind]::DWord
+
+    if (Set-ShellValue 'Software\Microsoft\Windows\DWM' 'ColorizationColor' (ConvertTo-U32 $p.Color) $D) { [void]$log.Add('color') }
+    if (Set-ShellValue 'Software\Microsoft\Windows\DWM' 'AccentColor'       (ConvertTo-U32 $p.Accent) $D) { [void]$log.Add('accent') }
+    if (Set-ShellValue 'Software\Microsoft\Windows\DWM' 'ColorPrevalence'   ([uint32]1) $D) { [void]$log.Add('prev') }
+
+    $lit = [uint32]([int][bool]$p.Light)
+    [void](Set-ShellValue 'Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' 'AppsUseLightTheme'    $lit $D)
+    [void](Set-ShellValue 'Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' 'SystemUsesLightTheme' $lit $D)
+
+    $si = [uint32]([int][bool]$p.SmallIcons)
+    [void](Set-ShellValue 'Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced' 'TaskbarSmallIcons' $si $D)
+
+    $wp = Join-Path $script:shellWallDir $p.Wall
+    if (Test-Path -LiteralPath $wp) {
+        [void][TP3.Shell]::SystemParametersInfo(20, 0, $wp, 3)
+        [void]$log.Add('wall')
+    }
+
+    if ($p.Topbar) {
+        $sp = Join-Path $env:ProgramData 'WinRust\style.txt'
+        if (Test-Path -LiteralPath $sp) {
+            try {
+                [IO.File]::WriteAllText($sp, $p.Topbar, (New-Object Text.UTF8Encoding $false))
+                [void]$log.Add('topbar')
+            } catch { [void]$log.Add('topbar-denied') }
+        } else { [void]$log.Add('topbar-absent') }
+    }
+
+    Refresh-Explorer
+    Write-Trace ('shell -> ' + $id + ' [' + ($log -join ',') + ']')
+    return @($log)
+}
+
+function Restore-ShellSnapshot {
+    if (-not (Test-Path -LiteralPath $script:shellSnapPath)) { return $false }
+    $st = Get-Content -LiteralPath $script:shellSnapPath -Raw | ConvertFrom-Json
+    $D = [Microsoft.Win32.RegistryValueKind]::DWord
+
+    if ($st.ColorizationColor) { [void](Set-ShellValue 'Software\Microsoft\Windows\DWM' 'ColorizationColor' (ConvertTo-U32 $st.ColorizationColor) $D) }
+    if ($st.AccentColor)       { [void](Set-ShellValue 'Software\Microsoft\Windows\DWM' 'AccentColor'       (ConvertTo-U32 $st.AccentColor) $D) }
+    [void](Set-ShellValue 'Software\Microsoft\Windows\DWM' 'ColorPrevalence' ([uint32][int]$st.ColorPrevalence) $D)
+    [void](Set-ShellValue 'Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' 'AppsUseLightTheme'    ([uint32][int]$st.AppsUseLightTheme) $D)
+    [void](Set-ShellValue 'Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' 'SystemUsesLightTheme' ([uint32][int]$st.SystemUsesLightTheme) $D)
+    [void](Set-ShellValue 'Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced' 'TaskbarSmallIcons' ([uint32][int]$st.TaskbarSmallIcons) $D)
+
+    # 壁纸按"备份副本 → 原路径 → 系统默认"三级退，总有一张能落回去。
+    # 原来是 Windows 聚焦图的那种情况，原文件早被系统轮换清掉了，只能走备份。
+    $wp = ''
+    if ($st.WallpaperBackup -and (Test-Path -LiteralPath ([string]$st.WallpaperBackup))) {
+        $wp = [string]$st.WallpaperBackup
+    } elseif ($st.Wallpaper -and (Test-Path -LiteralPath ([string]$st.Wallpaper))) {
+        $wp = [string]$st.Wallpaper
+    } else {
+        $fallback = Join-Path $env:WINDIR 'Web\Wallpaper\Windows\img0.jpg'
+        if (Test-Path -LiteralPath $fallback) { $wp = $fallback }
+    }
+    if ($wp) {
+        [void][TP3.Shell]::SystemParametersInfo(20, 0, $wp, 3)
+        Write-Trace ('shell: wallpaper restored -> ' + $wp)
+    } else {
+        Write-Trace 'shell: no wallpaper source available, left as is'
+    }
+
+    if ($st.Topbar) {
+        $sp = Join-Path $env:ProgramData 'WinRust\style.txt'
+        if (Test-Path -LiteralPath $sp) {
+            try { [IO.File]::WriteAllText($sp, [string]$st.Topbar, (New-Object Text.UTF8Encoding $false)) } catch { }
+        }
+    }
+
+    Refresh-Explorer
+    Write-Trace 'shell: restored from snapshot'
+    return $true
+}
+
+# 判断当前看起来像哪一套：壁纸文件名能对上就算命中，对不上就报"自定义"
+function Get-CurrentShellId {
+    $wp = [string](Get-ShellValue 'Control Panel\Desktop' 'Wallpaper')
+    if ($wp) {
+        $leaf = Split-Path $wp -Leaf
+        foreach ($p in $script:shellProfiles) {
+            if ($leaf -eq $p.Wall) { return $p.Id }
+        }
+    }
+    return ''
+}
+
+function Show-SystemWindow {
+    if ($null -ne $script:shellWin -and $script:shellWin.IsVisible) {
+        $script:shellWin.Activate()
+        return
+    }
+
+    $w = New-Object System.Windows.Window
+    $w.Title = '系统'
+    $w.Width = 812
+    $w.Height = 704
+    $w.WindowStyle = [System.Windows.WindowStyle]::None
+    $w.AllowsTransparency = $true
+    $w.Background = [System.Windows.Media.Brushes]::Transparent
+    $w.WindowStartupLocation = [System.Windows.WindowStartupLocation]::CenterScreen
+    $w.ShowInTaskbar = $false
+    $w.ResizeMode = [System.Windows.ResizeMode]::NoResize
+    $w.FontFamily = 'Microsoft YaHei UI'
+    $script:shellWin = $w
+
+    $root = New-Object System.Windows.Controls.Border
+    $root.CornerRadius = 16
+    $root.Background = New-Brush $theme.background
+    $root.BorderBrush = New-Brush $theme.border
+    $root.BorderThickness = 1
+    $w.Content = $root
+    $root.Add_MouseLeftButtonDown({
+        param($s, $e)
+        if ($e.ButtonState -eq [System.Windows.Input.MouseButtonState]::Pressed) {
+            try { $script:shellWin.DragMove() } catch { }
+        }
+    })
+
+    $col = New-Object System.Windows.Controls.StackPanel
+    $col.Margin = '28,24,28,20'
+    $root.Child = $col
+
+    # ---- 标题行
+    $head = New-Object System.Windows.Controls.Grid
+    $col.Children.Add($head) | Out-Null
+
+    $hl = New-Object System.Windows.Controls.StackPanel
+    $head.Children.Add($hl) | Out-Null
+
+    $t1 = New-Object System.Windows.Controls.TextBlock
+    $t1.Text = '系统'
+    $t1.FontSize = 20
+    $t1.FontWeight = [System.Windows.FontWeights]::SemiBold
+    $t1.Foreground = New-Brush $theme.text
+    $hl.Children.Add($t1) | Out-Null
+
+    $t2 = New-Object System.Windows.Controls.TextBlock
+    $t2.Text = '同一条 Windows，换一层外壳。程序、文件、账户都不搬。'
+    $t2.FontSize = 12
+    $t2.Margin = '0,6,0,0'
+    $t2.Foreground = New-Brush $theme.muted
+    $hl.Children.Add($t2) | Out-Null
+
+    $x = New-Object System.Windows.Controls.TextBlock
+    $x.Text = '✕'
+    $x.FontSize = 14
+    $x.Padding = '8,2,2,8'
+    $x.Cursor = [System.Windows.Input.Cursors]::Hand
+    $x.Foreground = New-Brush $theme.muted
+    $x.HorizontalAlignment = 'Right'
+    $x.VerticalAlignment = 'Top'
+    $x.Add_MouseLeftButtonUp({ $script:shellWin.Close() })
+    $head.Children.Add($x) | Out-Null
+
+    # ---- 当前状态条
+    $bar = New-Object System.Windows.Controls.Border
+    $bar.CornerRadius = 8
+    $bar.Background = New-Brush $theme.card
+    $bar.BorderBrush = New-Brush $theme.cardBorder
+    $bar.BorderThickness = 1
+    $bar.Padding = '14,10,14,10'
+    $bar.Margin = '0,18,0,16'
+    $col.Children.Add($bar) | Out-Null
+
+    $barTxt = New-Object System.Windows.Controls.TextBlock
+    $barTxt.FontSize = 12
+    $barTxt.Foreground = New-Brush $theme.muted
+    $bar.Child = $barTxt
+
+    $syncBar = {
+        $cur = Get-CurrentShellId
+        $label = '自定义'
+        if ($cur) { $label = ($script:shellProfiles | Where-Object { $_.Id -eq $cur }).Name }
+        $dark = [int](Get-ShellValue 'Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' 'SystemUsesLightTheme')
+        $mode = if ($dark -eq 1) { '浅色' } else { '深色' }
+        $hasWr = Test-Path -LiteralPath (Join-Path $env:ProgramData 'WinRust\style.txt')
+        $wr = if ($hasWr) { 'winRust 外壳已就位' } else { 'winRust 未安装（复古皮肤不可用）' }
+        $snap = if (Test-Path -LiteralPath $script:shellSnapPath) { '可退回切换前' } else { '尚未建立还原点' }
+        $barTxt.Text = ('当前：{0} · {1} · {2}　|　{3}' -f $label, $mode, $snap, $wr)
+    }
+    & $syncBar
+
+    # ---- 卡片网格
+    $grid = New-Object System.Windows.Controls.WrapPanel
+    $grid.Orientation = 'Horizontal'
+    $col.Children.Add($grid) | Out-Null
+
+    foreach ($p in $script:shellProfiles) {
+        $b = New-Object System.Windows.Controls.Border
+        $b.Width = 348
+        $b.Height = 156
+        $b.Margin = '0,0,12,12'
+        $b.CornerRadius = 12
+        $b.Background = New-Brush $theme.card
+        $b.BorderBrush = New-Brush $theme.cardBorder
+        $b.BorderThickness = 1
+        $grid.Children.Add($b) | Out-Null
+
+        $g = New-Object System.Windows.Controls.StackPanel
+        $g.Margin = '15,13,13,11'
+        $b.Child = $g
+
+        $top = New-Object System.Windows.Controls.StackPanel
+        $top.Orientation = 'Horizontal'
+        $g.Children.Add($top) | Out-Null
+
+        $chip = New-Object System.Windows.Controls.Border
+        $chip.Width = 10
+        $chip.Height = 10
+        $chip.CornerRadius = 5
+        $chip.Background = New-Brush $p.Chip
+        $chip.VerticalAlignment = 'Center'
+        $chip.Margin = '0,0,8,0'
+        $top.Children.Add($chip) | Out-Null
+
+        $nm = New-Object System.Windows.Controls.TextBlock
+        $nm.Text = $p.Name
+        $nm.FontSize = 14.5
+        $nm.FontWeight = [System.Windows.FontWeights]::SemiBold
+        $nm.Foreground = New-Brush $theme.text
+        $nm.VerticalAlignment = 'Center'
+        $top.Children.Add($nm) | Out-Null
+
+        $tg = New-Object System.Windows.Controls.TextBlock
+        $tg.Text = $p.Tag
+        $tg.FontSize = 11
+        $tg.Margin = '8,1,0,0'
+        $tg.VerticalAlignment = 'Center'
+        $tg.Foreground = New-Brush $theme.faint
+        $top.Children.Add($tg) | Out-Null
+
+        $g1 = New-Object System.Windows.Controls.TextBlock
+        $g1.Text = $p.Gains
+        $g1.FontSize = 11.5
+        $g1.Margin = '0,9,0,0'
+        $g1.TextWrapping = 'Wrap'
+        $g1.Foreground = New-Brush $theme.muted
+        $g.Children.Add($g1) | Out-Null
+
+        $g2 = New-Object System.Windows.Controls.TextBlock
+        $g2.Text = $p.Lacks
+        $g2.FontSize = 11
+        $g2.Margin = '0,5,0,0'
+        $g2.TextWrapping = 'Wrap'
+        $g2.Foreground = New-Brush $theme.faint
+        $g.Children.Add($g2) | Out-Null
+
+        # 切换按钮
+        $btn = New-Object System.Windows.Controls.Border
+        $btn.CornerRadius = 6
+        $btn.Padding = '12,5,12,5'
+        $btn.HorizontalAlignment = 'Right'
+        $btn.Margin = '0,9,0,0'
+        $btn.Cursor = [System.Windows.Input.Cursors]::Hand
+        $btn.Background = New-Brush $theme.input
+        $btn.BorderBrush = New-Brush $theme.border
+        $btn.BorderThickness = 1
+        $btn.Tag = $p.Id
+        $g.Children.Add($btn) | Out-Null
+
+        $bt = New-Object System.Windows.Controls.TextBlock
+        $bt.Text = '切换'
+        $bt.FontSize = 11.5
+        $bt.Foreground = New-Brush $theme.text
+        $btn.Child = $bt
+
+        $btn.Add_MouseEnter({ param($s, $e) $s.Background = New-Brush $theme.cardHover })
+        $btn.Add_MouseLeave({ param($s, $e) $s.Background = New-Brush $theme.input })
+        $btn.Add_MouseLeftButtonUp({
+            param($s, $e)
+            $id = [string]$s.Tag
+            $bt.Text = '切换中…'
+            try {
+                $r = Invoke-ShellProfile $id
+                Write-Trace ('shell applied ' + $id + ' -> ' + ($r -join ','))
+            } catch {
+                Write-Trace ('shell apply failed ' + $_.Exception.Message)
+            }
+            Start-Sleep -Milliseconds 600
+            $bt.Text = '切换'
+            & $syncBar
+        }.GetNewClosure())
+    }
+
+    # ---- 底栏
+    $foot = New-Object System.Windows.Controls.StackPanel
+    $foot.Orientation = 'Horizontal'
+    $foot.HorizontalAlignment = 'Right'
+    $foot.Margin = '0,2,0,0'
+    $col.Children.Add($foot) | Out-Null
+
+    $rb = New-Object System.Windows.Controls.Border
+    $rb.CornerRadius = 6
+    $rb.Padding = '14,7,14,7'
+    $rb.Margin = '0,0,10,0'
+    $rb.Cursor = [System.Windows.Input.Cursors]::Hand
+    $rb.Background = New-Brush $theme.input
+    $rb.BorderBrush = New-Brush $theme.border
+    $rb.BorderThickness = 1
+    $foot.Children.Add($rb) | Out-Null
+
+    $rt = New-Object System.Windows.Controls.TextBlock
+    $rt.Text = '还原到切换前'
+    $rt.FontSize = 12
+    $rt.Foreground = New-Brush $theme.text
+    $rb.Child = $rt
+
+    $rb.Add_MouseLeftButtonUp({
+        $ok = Restore-ShellSnapshot
+        if (-not $ok) {
+            $barTxt.Text = '还没建立还原点 —— 先切一次，还原点会自己生成'
+        } else {
+            & $syncBar
+            $barTxt.Text = '已还原到切换前的样子'
+        }
+    }.GetNewClosure())
+
+    $cb = New-Object System.Windows.Controls.Border
+    $cb.CornerRadius = 6
+    $cb.Padding = '14,7,14,7'
+    $cb.Cursor = [System.Windows.Input.Cursors]::Hand
+    $cb.Background = New-Brush $theme.accent
+    $foot.Children.Add($cb) | Out-Null
+
+    $ct = New-Object System.Windows.Controls.TextBlock
+    $ct.Text = '关闭'
+    $ct.FontSize = 12
+    $ct.Foreground = New-Brush '#FFFFFF'
+    $cb.Child = $ct
+    $cb.Add_MouseLeftButtonUp({ $script:shellWin.Close() })
+
+    $w.Add_KeyDown({
+        param($s, $e)
+        if ($e.Key -eq [System.Windows.Input.Key]::Escape) { $script:shellWin.Close() }
+    })
+
+    Write-Trace 'syswin shown'
+    [void]$w.ShowDialog()
+    $script:shellWin = $null
+}
+$miSystems.Add_Click({ Show-SystemWindow })
 
 # ---------------------------------------------------------------- 收起态时钟
 # 关掉时整块 Collapsed，不留空位；开着每分钟跟一次系统时间（10 秒检查一次够用，也不费电）
@@ -2792,6 +3329,26 @@ $win.Add_ContentRendered({
     if ($env:TP_SHOWFEAT) {
         $win.Dispatcher.BeginInvoke([Action]{
             try { Show-FeatureWindow } catch { Write-Trace ('featwin error: ' + $_.Exception.Message) }
+        }, [System.Windows.Threading.DispatcherPriority]::Background) | Out-Null
+    }
+    # 调试用：设 TP_SHELL=win11 启动时直接切一套外壳，可核验整条链路而不依赖点鼠标
+    if ($env:TP_SHELL) {
+        $win.Dispatcher.BeginInvoke([Action]{
+            try {
+                if ($env:TP_SHELL -eq 'restore') {
+                    $ok = Restore-ShellSnapshot
+                    Write-Trace ('TP_SHELL restore -> ' + $ok)
+                } else {
+                    $r = Invoke-ShellProfile $env:TP_SHELL
+                    Write-Trace ('TP_SHELL ' + $env:TP_SHELL + ' -> [' + ($r -join ',') + ']')
+                }
+            } catch { Write-Trace ('TP_SHELL error: ' + $_.Exception.Message) }
+        }, [System.Windows.Threading.DispatcherPriority]::Background) | Out-Null
+    }
+    # 调试用：设 TP_SHOWSYSTEM=1 启动时直接弹系统切换窗，方便截图核对
+    if ($env:TP_SHOWSYSTEM) {
+        $win.Dispatcher.BeginInvoke([Action]{
+            try { Show-SystemWindow } catch { Write-Trace ('syswin error: ' + $_.Exception.Message) }
         }, [System.Windows.Threading.DispatcherPriority]::Background) | Out-Null
     }
     # 调试用：设 TP_WINMODE=1 直接用伴生布局展开，不必真按 Win

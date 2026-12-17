@@ -210,14 +210,14 @@
 <main class="wrap">
 
   <section class="hero" style="padding-top:78px">
-    <span class="eyebrow"><b>v1.6.1</b> · Win 键伴生 · 单文件 exe · PowerShell 5.1 + WPF · 不装任何东西</span>
+    <span class="eyebrow"><b>v1.7.0</b> · 系统切换 · Win 键伴生 · 单文件 exe · PowerShell 5.1 + WPF · 不装任何东西</span>
     <h1>桌面上那堆工具，<br><span>收进顶部一条胶囊。</span></h1>
     <p class="lede">
       收起时只是屏幕顶部一枚 460×48 的小条，鼠标一离开就沉到边缘只留一条边，点一下或按 <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Space</kbd>
       就长开成一屏分类图标；敲几个字或按方向键就开工具。分组、改名、排序、配色、磁贴大小，全在面板里改。
     </p>
     <div class="cta">
-      <a class="btn primary" href="https://github.com/MedianiGray/tools-panel/releases/latest">下载 exe（单文件 · 150 KB）</a>
+      <a class="btn primary" href="https://github.com/MedianiGray/tools-panel/releases/latest">下载 exe（单文件 · 175 KB）</a>
       <a class="btn line" href="https://github.com/MedianiGray/tools-panel/archive/refs/heads/main.zip">下载 ZIP 源码</a>
       <a class="btn line" href="https://github.com/MedianiGray/tools-panel" target="_blank" rel="noopener">看源码</a>
     </div>
@@ -275,6 +275,24 @@
       <li><b>不抢焦点</b>：伴生展开时不主动聚焦搜索框，否则会把开始菜单顶掉，那就变成「替换」了。鼠标点搜索框照样能打字。</li>
       <li><b>自己不算「菜单关了」</b>：收起判据是「前台是托盘窗口，或者前台是自己」。少了后半句，面板一激活就把自己收了。</li>
       <li><b>位置可配</b>：<code>winmode.menuWidth / gap / margin</code> 三个数决定贴在哪；换 Win11 或改过开始菜单宽度就调这三个数，不用改代码。</li>
+    </ul>
+  </section>
+
+  <section id="sysswitch">
+    <div class="kicker">One Windows, many shells</div>
+    <h2>不装第二个系统，直接换一层壳</h2>
+    <p class="sub">右键胶囊 →「系统切换…」。五个按钮不是五个分区、也不是五次重启——它是同一条 Windows 换掉强调色、明暗、任务栏尺度和壁纸，程序、文件、账户全都不搬，桌面闪一下就过去了。</p>
+
+    <figure class="shot" style="margin-top:22px">
+      <img src="img/sysswitch.png" alt="系统切换窗：Windows 11 / 10 / 8.1 / 7 / XP 五张卡片，每张都标出能换成什么、换不了什么" loading="lazy">
+      <figcaption>每张卡片都写清楚「能换什么」和「换不了什么」，不画不存在的饼</figcaption>
+    </figure>
+
+    <ul class="bullets" style="margin-top:22px">
+      <li><b>换之前先整份存快照</b>：不只是记路径，壁纸图本身也复制一份到 <code>%LOCALAPPDATA%\ToolsPanel\</code>。Windows 聚焦的壁纸缓存在系统目录里，过几天就被轮换清掉，只记路径到时候还不了原。</li>
+      <li><b>快照只存一次</b>：来回切十次，还原点始终是最初那一次，不会切到 Win7 时把 Win7 当成「原生」再存一遍。</li>
+      <li><b>只碰用户级设置</b>：四处 <code>HKCU</code> 项——DWM 配色、明暗、任务栏图标尺度、桌面壁纸。不碰 <code>HKLM</code>、不碰引导、不碰分区。改完重启一次 explorer 让任务栏重读，面板自己是独立进程，不会被带着关掉。</li>
+      <li><b>换不了的说清楚</b>：圆角窗口和 Mica 材质要 DWM 逐像素合成，Win10 内核给不了；这两项走 <a href="https://github.com/Lemxy/WinRust">winRust</a> 的复古皮肤补形态。没装就跳过并在窗口里标出来，不假装切了。</li>
     </ul>
   </section>
 
@@ -418,7 +436,7 @@
 
     <details open>
       <summary>为什么是 PowerShell + WPF，而不是别的语言？</summary>
-      <p>面板本身就是几万个 WPF 对象，用 C# 重写收益不大，反而要多一套构建链。所以保留 PowerShell 写界面，另配一个 150 KB 的 C# 外壳把脚本内嵌成单文件 exe：双击即用、带图标、配置就在旁边。要改代码仍可直接跑 <code>panel.ps1</code>，两种形态同一份脚本。</p>
+      <p>面板本身就是几万个 WPF 对象，用 C# 重写收益不大，反而要多一套构建链。所以保留 PowerShell 写界面，另配一个 175 KB 的 C# 外壳把脚本内嵌成单文件 exe：双击即用、带图标、配置就在旁边。要改代码仍可直接跑 <code>panel.ps1</code>，两种形态同一份脚本。</p>
     </details>
     <details>
       <summary>保存之后为什么窗口闪一下？</summary>
@@ -445,7 +463,7 @@
   <footer>
     <div class="row">
       <div>
-        <div style="color:var(--text);font-weight:600;margin-bottom:4px">工具面板 v1.6.1</div>
+        <div style="color:var(--text);font-weight:600;margin-bottom:4px">工具面板 v1.7.0</div>
         MIT © 2026 MedianiGray · 用 PowerShell 和 WPF 写的，没别的
       </div>
       <div style="display:flex;gap:18px">

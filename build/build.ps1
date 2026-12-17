@@ -110,3 +110,17 @@ if ($code -ne 0) { throw "编译失败，exit=$code" }
 
 $item = Get-Item $exe
 Write-Host ("exe: {0}  {1:N1} KB  {2}" -f $item.FullName, ($item.Length / 1KB), $item.LastWriteTime)
+
+# ---------------------------------------------------------------- 壁纸
+# 系统切换用到的五张壁纸不内嵌（一张几百 KB，塞进去 exe 就十兆了），
+# 跟着 exe 放在 wallpapers\ 下。panel.ps1 读 $configRoot\wallpapers，
+# 而 TOOLSPANEL_HOME 就是 exe 所在目录，所以路径天然对上。
+$wallSrc = Join-Path $root 'wallpapers'
+$wallDst = Join-Path $dist 'wallpapers'
+if (Test-Path -LiteralPath $wallSrc) {
+    if (-not (Test-Path -LiteralPath $wallDst)) { New-Item -ItemType Directory -Path $wallDst | Out-Null }
+    Copy-Item -Path (Join-Path $wallSrc '*') -Destination $wallDst -Force
+    Write-Host ("wallpapers: {0} files -> {1}" -f (Get-ChildItem -LiteralPath $wallDst -File).Count, $wallDst)
+} else {
+    Write-Host 'wallpapers: 源目录不存在，跳过（系统切换只换配色不换壁纸）'
+}

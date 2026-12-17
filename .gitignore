@@ -22,3 +22,9 @@ dist/config.json
 dist/panel.log
 dist/*.bak
 dist/panel.log.*
+
+# 系统切换的运行产物：快照是本机当前壁纸与配色，带壁纸副本；
+# wallpapers 是 build 时从根目录 wallpapers/ 复制过去的
+dist/shell-snapshot.json
+dist/wallpapers/_original.png
+dist/wallpapers/

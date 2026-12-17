@@ -198,6 +198,7 @@
     <nav class="links">
       <a href="#winmode">Win 键</a>
       <a href="#sysswitch">系统切换</a>
+      <a href="#pagefile">虚拟内存</a>
       <a href="#monitor">监看</a>
       <a href="#feature">能力</a>
       <a href="#auto">自动识别</a>
@@ -212,7 +213,7 @@
 <main class="wrap">
 
   <section class="hero" style="padding-top:78px">
-    <span class="eyebrow"><b>v1.12.0</b> · 自动清理 · 清理历史 · 胶囊停靠 · 流量历史 · 阈值提醒 · CPU 温度 · 系统状态 · 系统切换 · Win 键伴生 · 单文件 exe · 不装任何东西</span>
+    <span class="eyebrow"><b>v1.13.0</b> · 虚拟内存 · 自动清理 · 清理历史 · 胶囊停靠 · 流量历史 · 阈值提醒 · CPU 温度 · 系统状态 · 系统切换 · Win 键伴生 · 单文件 exe · 不装任何东西</span>
     <h1>桌面上那堆工具，<br><span>收进顶部一条胶囊。</span></h1>
     <p class="lede">
       收起时只是屏幕顶部一枚 478×48 的小条，鼠标一离开就沉到边缘只留一条边，点一下或按 <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Space</kbd>
@@ -334,6 +335,25 @@
       <li><b>清理分五档，不是一颗「Clean memory」按钮</b>：回收工作集（普通账户即可）、清低优先待机、清待机列表、清已修改页、清文件缓存（后四档要管理员）。按杀伤力分两行：第一行只丢可再生的缓存页，第二行要写回磁盘或压缩缓存，会让人感觉到一下。</li>
       <li><b>提权不假成功</b>：<code>AdjustTokenPrivileges</code> 在权限名对、但当前令牌没分到时仍返回成功，必须再看 <code>GetLastWin32Error()</code> 是否为 0。否则就是「点了、说成功、其实什么也没清」。</li>
       <li><b>实测过的不含糊</b>：管理员下清文件缓存把系统缓存从 1857 MB 压到 115 MB（13ms），回收工作集释放 566 MB（213 个进程、461ms）；非管理员下返回 <code>False</code>，不会假装清过。低优先待机与已修改页这两档用的是同一族命令字，还没在管理员下点通，README 里直接写明未实测，不糊过去。</li>
+    </ul>
+  </section>
+
+  <section id="pagefile">
+    <div class="kicker">Where the memory actually goes</div>
+    <h2>物理内存、提交量、页面文件，串成一条能调的链</h2>
+    <p class="sub">右键胶囊 →「虚拟内存…」。上面是系统报的数，中间一句「调度判断」把当前提交量和加速阈值对起来，下面直接改：选盘、填初始与最大、应用。改完要重启才重建页面文件——注册表是下次开机的施工图。</p>
+
+    <figure class="shot" style="margin-top:22px">
+      <img src="img/pagefile.png" alt="虚拟内存窗：物理内存 7.43 GB / 可用 2.66 GB、提交量 9.6 of 25.7 GB 37.5%、页面文件 2 个实际 18.3 GB 系统托管、J 与 K 两行、盘符选择、初始/最大输入、关闭交回托管应用三个按钮" loading="lazy">
+      <figcaption>托管状态下如实标「系统托管 是」，并把 WMI 实际在用的两个页面文件列出来标「系统决定」，不拿注册表里那条 <code>?:\pagefile.sys</code> 占位冒充真盘</figcaption>
+    </figure>
+
+    <ul class="bullets" style="margin-top:22px">
+      <li><b>设置值只认注册表</b>：配置被删之后 <code>Win32_PageFileSetting</code> 会自己编一条 <code>C:\pagefile.sys 0 0</code> 出来，看着像真配置。所以「设置值」读 <code>PagingFiles</code>，「实际分配 / 已用 / 峰值」读 <code>Win32_PageFileUsage</code>，两套数据不混着用。</li>
+      <li><b>托管态的占位符先摘掉</b>：系统托管时注册表里就写一条 <code>?:\pagefile.sys</code>，它不是盘。任何手动写入前必须先摘掉，否则会跟着手动条目一起写回去。</li>
+      <li><b>提权脚本零参数</b>：参数一律以常量写进生成的脚本正文，<code>Start-Process -Verb RunAs</code> 只传一个 <code>-File</code>。走命令行命名参数时盘符和模式会丢，落到删除分支、盘符为空，那就是「删全部」——这一版第一稿真这么干过。</li>
+      <li><b>空盘符的删除直接拒绝</b>：<code>del</code> 分支第一句就挡，盘符为空不往下走。宁可多一条判断，不留一个能把机器配置一次清空的路径。</li>
+      <li><b>盘满要点名</b>：页面文件所在的盘剩余不足 300 MB 时，判断句里直接写「K: 只剩 32 MB，写盘会失败」，而不是只说一句「内存偏高」。</li>
     </ul>
   </section>
 

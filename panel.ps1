@@ -24,7 +24,7 @@ $here = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvoca
 # 设了 TOOLSPANEL_HOME 就以它为准；直接跑脚本时该变量为空，行为与原来一致。
 $configRoot = if ($env:TOOLSPANEL_HOME) { $env:TOOLSPANEL_HOME } else { $here }
 $cfgPath = Join-Path $configRoot 'config.json'
-$script:version = '1.12.0'
+$script:version = '1.13.0'
 # 脚本自己的路径：提权重启时要按原样再拉一遍（exe 里跑时 $PSCommandPath 指向释放出来的 runtime\panel.ps1）
 $script:selfPath = $PSCommandPath
 # 保存后自动重启时置 true，避免关窗回调把「正在退出」误当成用户拖过窗口
@@ -2868,11 +2868,16 @@ $miCleanLog = New-Object System.Windows.Controls.MenuItem
 $miCleanLog.Header = '清理历史…'
 $miCleanLog.Template = $miTpl
 $miCleanLog.Add_Click({ Show-CleanLogWindow })
+$miPage = New-Object System.Windows.Controls.MenuItem
+$miPage.Header = '虚拟内存…'
+$miPage.Template = $miTpl
+$miPage.Add_Click({ Show-PageFileWindow })
 if ($script:featBoost) {
     $ixBoost = $islandCtx.Items.IndexOf($miBoost)
     if ($ixBoost -lt 0) { $ixBoost = 0 }
     [void]$islandCtx.Items.Insert($ixBoost + 1, $miAuto)
     [void]$islandCtx.Items.Insert($ixBoost + 2, $miCleanLog)
+    [void]$islandCtx.Items.Insert($ixBoost + 3, $miPage)
 }
 
 # 胶囊位置：三选一，当前那项前面打点。点完立刻落盘并挪位置，不用重启。
@@ -4710,6 +4715,800 @@ function Show-CleanLogWindow {
     [void]$lw.ShowDialog()
 }
 
+# ---------------------------------------------------------------- 虚拟内存
+# 页面文件是"内存不够时的最后一道"。这一块不猜数：每个页面文件的大小、实际分配、
+# 当前用量、峰值全读 Win32_PageFileSetting / Win32_PageFileUsage，提交上限读
+# Win32_OperatingSystem。改设置要 SeCreatePagefilePrivilege，普通账户拿不到，
+# 所以改的时候单次提权跑一个小脚本、结果写文件回传——不用把整个面板重启成管理员。
+
+$script:pageApplyPath = Join-Path $configRoot 'pagefile-apply.ps1'
+$script:pageResultPath = Join-Path $configRoot 'pagefile-result.txt'
+
+function Get-PageFileInfo {
+    # 页面文件的"设置值"以注册表 PagingFiles 为准：WMI 在配置被删后会自己编一条
+    # C:\pagefile.sys 0 0 出来，看着像真的，其实不是。实际占用/峰值才读 WMI。
+    $o = [ordered]@{
+        autoManaged = $false
+        entries     = @()
+        physTotal   = 0.0
+        physFree    = 0.0
+        commitUsed  = 0.0
+        commitLimit = 0.0
+        drives      = @()
+        error       = ''
+    }
+    try {
+        $cs = Get-CimInstance Win32_ComputerSystem -ErrorAction Stop
+        $o.autoManaged = [bool]$cs.AutomaticManagedPagefile
+        $o.physTotal = [double]$cs.TotalPhysicalMemory / 1GB
+    } catch { $o.error = $_.Exception.Message }
+
+    try {
+        $os = Get-CimInstance Win32_OperatingSystem -ErrorAction Stop
+        $vt = [double]$os.TotalVirtualMemorySize * 1KB
+        $vf = [double]$os.FreeVirtualMemory * 1KB
+        $o.commitLimit = $vt
+        $o.commitUsed = [Math]::Max([double]0, ($vt - $vf))
+        if ($o.physTotal -le 0) { $o.physTotal = [double]$os.TotalVisibleMemorySize / 1MB }
+        $o.physFree = [double]$os.FreePhysicalMemory / 1MB
+    } catch { }
+
+    $useMap = @{}
+    try {
+        foreach ($u in @(Get-CimInstance Win32_PageFileUsage -ErrorAction Stop)) {
+            $useMap[([string]$u.Name).ToLower()] = $u
+        }
+    } catch { }
+
+    $list = New-Object System.Collections.ArrayList
+    $seen = @{}
+    try {
+        $raw = @(Get-PageFileRegLines)
+        foreach ($line in $raw) {
+            $parts = ([string]$line).Trim() -split '\s+'
+            if ($parts.Count -lt 1 -or [string]::IsNullOrWhiteSpace($parts[0])) { continue }
+            $nm = $parts[0]
+            # 托管状态下注册表写的是 ?:\pagefile.sys 这种占位，不代表真实落在哪
+            if ($nm -like '?:*') { continue }
+            $seen[$nm.ToLower()] = $true
+            $ini = 0
+            $mx = 0
+            if ($parts.Count -ge 3) {
+                [void][int]::TryParse($parts[1], [ref]$ini)
+                [void][int]::TryParse($parts[2], [ref]$mx)
+            }
+            $u = $useMap[$nm.ToLower()]
+            [void]$list.Add([pscustomobject]@{
+                Name    = $nm
+                Drive   = ([string][IO.Path]::GetPathRoot($nm)).TrimEnd('\')
+                InitMB  = $ini
+                MaxMB   = $mx
+                AllocMB = $(if ($u) { [int]$u.AllocatedBaseSize } else { 0 })
+                UsedMB  = $(if ($u) { [int]$u.CurrentUsage } else { 0 })
+                PeakMB  = $(if ($u) { [int]$u.PeakUsage } else { 0 })
+            })
+        }
+    } catch { }
+    # 注册表没写、进程却真在用的（托管，或配置被改过后残留）：InitMB=-1 表示"系统决定"
+    foreach ($k in $useMap.Keys) {
+        if ($seen.ContainsKey($k)) { continue }
+        $u = $useMap[$k]
+        [void]$list.Add([pscustomobject]@{
+            Name    = [string]$u.Name
+            Drive   = ([string][IO.Path]::GetPathRoot([string]$u.Name)).TrimEnd('\')
+            InitMB  = -1
+            MaxMB   = -1
+            AllocMB = [int]$u.AllocatedBaseSize
+            UsedMB  = [int]$u.CurrentUsage
+            PeakMB  = [int]$u.PeakUsage
+        })
+    }
+    # 固定按盘符排：托管态下 WMI 的返回顺序是哈希顺序，K 会跑到 J 前面
+    $o.entries = @($list | Sort-Object Drive)
+
+    $dl = New-Object System.Collections.ArrayList
+    try {
+        foreach ($d in @(Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' -ErrorAction Stop)) {
+            [void]$dl.Add([pscustomobject]@{
+                Letter  = [string]$d.DeviceID
+                FreeGB  = [double]$d.FreeSpace / 1GB
+                TotalGB = [double]$d.Size / 1GB
+            })
+        }
+    } catch { }
+    $o.drives = $dl
+    return [pscustomobject]$o
+}
+
+# 注册表里页面文件那几行，原样读出来（不展开环境变量，保持 ?:\pagefile.sys 这类写法）
+function Get-PageFileRegLines {
+    $path = 'SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management'
+    try {
+        $rk = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($path)
+        if ($null -eq $rk) { return @() }
+        $v = $rk.GetValue('PagingFiles', @(), [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        $rk.Close()
+        return @($v | ForEach-Object { [string]$_ } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    } catch { return @() }
+}
+
+# 提权侧脚本模板。注意这里一律单引号 here-string：里面的 $ 全是字面量，
+# 只把下面几个占位符替换成常量。命令行只传 -File 一个参数，
+# 参数不再从命令行走，避免提权调用把命名参数吃掉。
+$script:pageApplyTpl = @'
+$ErrorActionPreference = 'Stop'
+$RES   = '__RES__'
+$Mode  = '__MODE__'
+$Drive = '__DRIVE__'
+$Init  = __INIT__
+$Max   = __MAX__
+$RegPath = 'SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management'
+function Reply([string]$s) { [IO.File]::WriteAllText($RES, $s, (New-Object Text.UTF8Encoding $false)) }
+try {
+    $rk = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($RegPath, $true)
+    if ($null -eq $rk) { throw '打不开注册表键' }
+    $cur = @($rk.GetValue('PagingFiles', @(), [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames) |
+             ForEach-Object { [string]$_ } | Where-Object { $_.Trim() -ne '' })
+
+    # 盘符路径 -> 初始/最大 的映射，保持原顺序
+    $map = [ordered]@{}
+    foreach ($line in $cur) {
+        $p = $line.Trim() -split '\s+'
+        $nm = $p[0]
+        $iv = 0; $mv = 0
+        if ($p.Count -ge 3) { [void][int]::TryParse($p[1], [ref]$iv); [void][int]::TryParse($p[2], [ref]$mv) }
+        $map[$nm] = @($iv, $mv)
+    }
+    # ?:\pagefile.sys 是系统托管时写的占位符，不是真盘；任何手动操作前先摘掉，
+    # 否则会跟手动条目一起写回去，变成一条指向不存在盘的垃圾配置。
+    foreach ($k in @($map.Keys | Where-Object { $_ -like '?:*' })) { $map.Remove($k) }
+
+    $auto = $null   # $null = 托管开关不动
+    $want = $null   # $null = 注册表不动
+    if ($Mode -eq 'auto') {
+        $auto = $true
+        # 交回托管：让 Windows 自己接管，不替它写 ?: 占位
+    }
+    elseif ($Mode -eq 'none') {
+        $auto = $false
+        $want = @()
+    }
+    elseif ($Mode -eq 'del') {
+        if ([string]::IsNullOrWhiteSpace($Drive)) { throw '没有指定盘符，拒绝删除（防止把全部页面文件一起删掉）' }
+        $auto = $false
+        $d = $Drive.TrimEnd('\')
+        $hit = @($map.Keys | Where-Object { $_ -like ($d + '\*') })
+        if ($hit.Count -eq 0) { throw ('注册表里没有 ' + $d + ' 的页面文件配置') }
+        foreach ($k in $hit) { $map.Remove($k) }
+        $want = @($map.Keys | ForEach-Object { ($_ + ' ' + $map[$_][0] + ' ' + $map[$_][1]) })
+    }
+    else {
+        if ([string]::IsNullOrWhiteSpace($Drive)) { throw '没有指定盘符' }
+        if ($Init -le 0 -or $Max -le 0) { throw '初始/最大值必须是正数（MB）' }
+        if ($Max -lt $Init) { throw '最大不能小于初始' }
+        $auto = $false
+        $d = $Drive.TrimEnd('\')
+        $map[($d + '\pagefile.sys')] = @($Init, $Max)
+        $want = @($map.Keys | ForEach-Object { ($_ + ' ' + $map[$_][0] + ' ' + $map[$_][1]) })
+    }
+
+    # 先写配置，再掰托管开关：顺序反过来的话中途失败会留下"关了托管但没配页面文件"
+    if ($null -ne $want) {
+        $rk.SetValue('PagingFiles', [string[]]$want, [Microsoft.Win32.RegistryValueKind]::MultiString)
+    }
+    $rk.Close()
+    if ($null -ne $auto) {
+        $cs = Get-CimInstance Win32_ComputerSystem
+        Set-CimInstance -InputObject $cs -Property @{ AutomaticManagedPagefile = [bool]$auto } -ErrorAction Stop
+    }
+
+    $chk = (Get-ItemProperty -LiteralPath ('HKLM:\' + $RegPath) -Name PagingFiles -ErrorAction SilentlyContinue).PagingFiles
+    $txt = (@($chk | ForEach-Object { [string]$_ } | Where-Object { $_.Trim() -ne '' }) -join ' ; ')
+    if ($txt -eq '') { $txt = '空，未设页面文件' }
+    Reply ('ok|' + $Mode + ' 已写入。当前配置：' + $txt + '。重启后按这个重建。')
+}
+catch {
+    Reply ('err|' + $_.Exception.Message)
+}
+'@
+
+function Invoke-PageFileChange {
+    param([string]$Mode, [string]$Drive = '', [int]$Init = 0, [int]$Max = 0)
+    # 空盘符的删除等于"删掉全部"，这条必须挡在前面
+    if ($Mode -eq 'del' -and [string]::IsNullOrWhiteSpace($Drive)) {
+        return 'err|没指定盘，已拒绝：这条会把所有页面文件一起删掉'
+    }
+    if ($Mode -eq 'set' -and [string]::IsNullOrWhiteSpace($Drive)) { return 'err|没选盘' }
+    try {
+        $apply = Join-Path $configRoot 'pagefile-apply.ps1'
+        $body = $script:pageApplyTpl
+        $body = $body.Replace('__RES__', $script:pageResultPath)
+        $body = $body.Replace('__MODE__', $Mode)
+        $body = $body.Replace('__DRIVE__', $Drive)
+        $body = $body.Replace('__INIT__', [string]$Init)
+        $body = $body.Replace('__MAX__', [string]$Max)
+        [IO.File]::WriteAllText($apply, $body, (New-Object Text.UTF8Encoding $true))
+        if (Test-Path -LiteralPath $script:pageResultPath) {
+            Remove-Item -LiteralPath $script:pageResultPath -Force -ErrorAction SilentlyContinue
+        }
+        Write-Trace ('pagefile: apply mode={0} drive={1} {2}/{3}' -f $Mode, $Drive, $Init, $Max)
+        # 只传 -File：提权调用对命名参数不友好，参数一律写进脚本正文
+        $args1 = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $apply + '"'))
+        $p = Start-Process -FilePath 'powershell.exe' -Verb RunAs -ArgumentList $args1 -WindowStyle Hidden -PassThru -ErrorAction Stop
+        Write-Trace ('pagefile: elevated pid=' + $p.Id)
+        $t0 = Get-Date
+        while (((Get-Date) - $t0).TotalSeconds -lt 60) {
+            if (Test-Path -LiteralPath $script:pageResultPath) { break }
+            Start-Sleep -Milliseconds 150
+        }
+        if (Test-Path -LiteralPath $script:pageResultPath) {
+            $r = ([IO.File]::ReadAllText($script:pageResultPath, [Text.Encoding]::UTF8)).Trim()
+            Write-Trace ('pagefile: result ' + $r)
+            return $r
+        }
+        Write-Trace 'pagefile: no result'
+        return 'err|没拿到结果（提权可能被取消或窗口被关掉）'
+    } catch {
+        $m = $_.Exception.Message
+        Write-Trace ('pagefile: failed ' + $m)
+        if ($m -match '取消|cancel|1223|1319') { return 'err|取消了提权，什么都没改' }
+        return ('err|' + $m)
+    }
+}
+
+function New-MbBox([int]$val) {
+    $tb = New-Object System.Windows.Controls.TextBox
+    $tb.Text = [string]$val
+    $tb.Width = 78
+    $tb.Height = 26
+    $tb.FontFamily = 'Consolas'
+    $tb.FontSize = 11.5
+    $tb.Foreground = New-Brush $theme.text
+    $tb.Background = New-Brush $theme.input
+    $tb.BorderThickness = '0'
+    $tb.Padding = '6,3'
+    $tb.TextAlignment = 'Right'
+    $tb.VerticalContentAlignment = 'Center'
+    $tb.Tag = 'noDrag'
+    return $tb
+}
+
+function New-FootBtn($text, $bg, $fg, [int]$padH = 13) {
+    $b = New-Object System.Windows.Controls.Border
+    $b.CornerRadius = '8'
+    $b.Padding = ("{0},7" -f $padH)
+    $b.Margin = '0,0,8,0'
+    $b.Cursor = 'Hand'
+    $b.Tag = 'noDrag'
+    $b.Background = New-Brush $bg
+    $t = New-Object System.Windows.Controls.TextBlock
+    $t.Text = $text
+    $t.FontFamily = 'Microsoft YaHei UI'
+    $t.FontSize = 11.5
+    $t.Foreground = New-Brush $fg
+    $b.Child = $t
+    return $b
+}
+
+# 重画摘要 + 调度判断 + 页面文件列表。返回这次读到的快照，外面拿它填盘符按钮和推荐值。
+function Fill-PageBody($body, $status) {
+    $info = Get-PageFileInfo
+    $body.Children.Clear()
+
+    $pct = 0.0
+    if ($info.commitLimit -gt 0) { $pct = [Math]::Round($info.commitUsed / $info.commitLimit * 100, 1) }
+    $pctCol = if ($pct -ge 90) { '#FF5C5C' } elseif ($pct -ge 75) { '#F0B429' } else { $theme.accent }
+
+    # ---------------- 摘要卡 ----------------
+    $sum = New-Object System.Windows.Controls.Border
+    $sum.CornerRadius = '10'
+    $sum.Background = New-Brush $theme.card
+    $sum.BorderBrush = New-Brush $theme.border
+    $sum.BorderThickness = '1'
+    $sum.Padding = '14,10,14,11'
+    $sumSp = New-Object System.Windows.Controls.StackPanel
+    $sum.Child = $sumSp
+    [void]$body.Children.Add($sum)
+
+    $addRow = {
+        param($label, $value, $dim, $valCol)
+        $g = New-Object System.Windows.Controls.Grid
+        $g.Margin = '0,0,0,3'
+        $c0 = New-Object System.Windows.Controls.ColumnDefinition
+        $c0.Width = '62'
+        [void]$g.ColumnDefinitions.Add($c0)
+        $c1 = New-Object System.Windows.Controls.ColumnDefinition
+        [void]$g.ColumnDefinitions.Add($c1)
+        $a = New-Object System.Windows.Controls.TextBlock
+        $a.Text = $label
+        $a.FontFamily = 'Microsoft YaHei UI'
+        $a.FontSize = 11
+        $a.Foreground = New-Brush $theme.muted
+        [void]$g.Children.Add($a)
+        $b2 = New-Object System.Windows.Controls.TextBlock
+        $b2.Text = $value
+        $b2.FontFamily = 'Microsoft YaHei UI'
+        $b2.FontSize = 11.5
+        $b2.Foreground = New-Brush $(if ($valCol) { $valCol } else { $theme.text })
+        [System.Windows.Controls.Grid]::SetColumn($b2, 1)
+        [void]$g.Children.Add($b2)
+        if ($dim) {
+            $d = New-Object System.Windows.Controls.TextBlock
+            $d.Text = $dim
+            $d.FontFamily = 'Microsoft YaHei UI'
+            $d.FontSize = 10.5
+            $d.Foreground = New-Brush $theme.faint
+            $d.Margin = '10,0,0,0'
+            $d.VerticalAlignment = 'Center'
+            $sp2 = New-Object System.Windows.Controls.StackPanel
+            $sp2.Orientation = 'Horizontal'
+            [void]$g.Children.Remove($b2)
+            [void]$sp2.Children.Add($b2)
+            [void]$sp2.Children.Add($d)
+            [System.Windows.Controls.Grid]::SetColumn($sp2, 1)
+            [void]$g.Children.Add($sp2)
+        }
+        [void]$sumSp.Children.Add($g)
+    }
+
+    & $addRow '物理内存' ('{0:0.00} GB' -f $info.physTotal) ('可用 {0:0.00} GB' -f $info.physFree) ''
+    & $addRow '提交量' ('{0:0.0} / {1:0.0} GB' -f ($info.commitUsed / 1GB), ($info.commitLimit / 1GB)) ('{0:0.0}%' -f $pct) $pctCol
+
+    # 提交量比例条：底槽固定宽，填充按百分比
+    $barW = 512
+    $barOut = New-Object System.Windows.Controls.Border
+    $barOut.Width = $barW
+    $barOut.Height = 5
+    $barOut.CornerRadius = '2.5'
+    $barOut.Background = New-Brush $theme.input
+    $barOut.HorizontalAlignment = 'Left'
+    $barOut.Margin = '0,2,0,6'
+    $barIn = New-Object System.Windows.Controls.Border
+    $barIn.Height = 5
+    $barIn.CornerRadius = '2.5'
+    $barIn.Background = New-Brush $pctCol
+    $barIn.HorizontalAlignment = 'Left'
+    $barIn.Width = [Math]::Max([double]2, ($barW * [Math]::Min([double]100, $pct) / 100))
+    $barOut.Child = $barIn
+    [void]$sumSp.Children.Add($barOut)
+
+    $allocTot = 0.0
+    foreach ($e in $info.entries) { $allocTot += [double]$e.AllocMB }
+    $allocTot = $allocTot / 1024
+    $managedTxt = if ($info.autoManaged) { '是（Windows 自己管）' } else { '否' }
+    & $addRow '页面文件' ('{0} 个 · 实际 {1:0.0} GB' -f @($info.entries).Count, $allocTot) ('系统托管 ' + $managedTxt) ''
+
+    # ---------------- 调度判断 ----------------
+    $judge = ''
+    $judgeCol = $theme.muted
+    # 阈值从实际配置取，别在文案里写死 85——用户改了阈值这句话就对不上了
+    $thr = [double]$script:autoThreshold
+    if ($thr -le 0) { $thr = 85 }
+    $lowDisk = @()
+    foreach ($e in $info.entries) {
+        $dv = $info.drives | Where-Object { $_.Letter -eq $e.Drive } | Select-Object -First 1
+        if ($dv -and ($dv.FreeGB * 1024) -lt 300) { $lowDisk += ('{0} 只剩 {1:0} MB' -f $e.Drive, ($dv.FreeGB * 1024)) }
+    }
+    if ($info.autoManaged) {
+        $judge = ('系统正在托管页面文件，放哪、多大由 Windows 定，注册表里只剩 ?:\pagefile.sys 这条占位。眼下实际在用 {0} 个、共 {1:0.0} GB。想钉死到指定盘：下面选盘、填大小、点应用。' -f @($info.entries).Count, $allocTot)
+    } elseif (@($info.entries).Count -eq 0) {
+        $judge = '现在一个页面文件都没有。物理内存吃满时程序会直接申请失败，7.4 GB 内存的机器不建议这么跑。'
+        $judgeCol = '#F0B429'
+    } elseif ($pct -ge 90) {
+        $judge = ('提交量已经 {0:0.0}%，再涨就要内存不足了。要么把页面文件挪到空间大的盘，要么现在点一次加速。' -f $pct)
+        $judgeCol = '#FF5C5C'
+    } else {
+        $judge = ('提交量 {0:0.0}%，离 {1:0}% 的加速阈值还有 {2:0.0} 个点。「电脑加速」过线时按当前档位回收工作集，两次之间至少隔 300 秒。' -f $pct, $thr, [Math]::Max([double]0, ($thr - $pct)))
+    }
+    if ($lowDisk.Count -gt 0) {
+        $judge = $judge + (' 注意：{0}，页面文件已经顶到盘满，写盘会失败。' -f ($lowDisk -join '，'))
+        $judgeCol = '#F0B429'
+    }
+    $jt = New-Object System.Windows.Controls.TextBlock
+    $jt.Text = $judge
+    $jt.FontFamily = 'Microsoft YaHei UI'
+    $jt.FontSize = 10.5
+    $jt.Foreground = New-Brush $judgeCol
+    $jt.TextWrapping = 'Wrap'
+    $jt.Margin = '0,8,0,8'
+    [void]$body.Children.Add($jt)
+
+    # ---------------- 页面文件列表 ----------------
+    $cols = @(56, 150, 92, 184)
+    $mkRow = {
+        param($isHead)
+        $g = New-Object System.Windows.Controls.Grid
+        $g.Margin = if ($isHead) { '0,0,0,4' } else { '0,0,0,3' }
+        foreach ($w in $cols) {
+            $cd = New-Object System.Windows.Controls.ColumnDefinition
+            $cd.Width = [string]$w
+            [void]$g.ColumnDefinitions.Add($cd)
+        }
+        $cdx = New-Object System.Windows.Controls.ColumnDefinition
+        [void]$g.ColumnDefinitions.Add($cdx)
+        return $g
+    }
+    $put = {
+        param($g, $txt, $col, $font, $size, $color, $align)
+        $t = New-Object System.Windows.Controls.TextBlock
+        $t.Text = [string]$txt
+        $t.FontFamily = $font
+        $t.FontSize = $size
+        $t.Foreground = New-Brush $color
+        $t.VerticalAlignment = 'Center'
+        if ($align) { $t.HorizontalAlignment = $align }
+        [System.Windows.Controls.Grid]::SetColumn($t, $col)
+        [void]$g.Children.Add($t)
+        return $t
+    }
+
+    $hg = & $mkRow $true
+    [void](& $put $hg '盘' 0 'Microsoft YaHei UI' 10 $theme.faint '')
+    [void](& $put $hg '设置 初始-最大' 1 'Microsoft YaHei UI' 10 $theme.faint '')
+    [void](& $put $hg '实际分配' 2 'Microsoft YaHei UI' 10 $theme.faint '')
+    [void](& $put $hg '已用 · 峰值' 3 'Microsoft YaHei UI' 10 $theme.faint '')
+    [void]$body.Children.Add($hg)
+
+    if (@($info.entries).Count -eq 0) {
+        $nt = New-Object System.Windows.Controls.TextBlock
+        $nt.Text = '（空）'
+        $nt.FontFamily = 'Microsoft YaHei UI'
+        $nt.FontSize = 11
+        $nt.Foreground = New-Brush $theme.faint
+        $nt.Margin = '0,2,0,4'
+        [void]$body.Children.Add($nt)
+    }
+
+    foreach ($e in $info.entries) {
+        $row = & $mkRow $false
+        [void](& $put $row ($e.Drive.TrimEnd(':')) 0 'Consolas' 11.5 $theme.text '')
+        $setTxt = if ($e.InitMB -lt 0) { '系统决定' } elseif ($e.InitMB -eq 0 -and $e.MaxMB -eq 0) { '未设定' } else { ('{0} - {1}' -f $e.InitMB, $e.MaxMB) }
+        [void](& $put $row $setTxt 1 'Consolas' 10.5 $theme.muted '')
+        [void](& $put $row ('{0:0.0} GB' -f ($e.AllocMB / 1024)) 2 'Consolas' 10.5 $theme.muted '')
+        [void](& $put $row ('{0:0.0} · {1:0.0} GB' -f ($e.UsedMB / 1024), ($e.PeakMB / 1024)) 3 'Consolas' 10.5 $theme.faint '')
+
+        $nm = $e.Name
+        $x = New-Object System.Windows.Controls.TextBlock
+        $x.Text = '×'
+        $x.FontFamily = 'Consolas'
+        $x.FontSize = 14
+        $x.Foreground = New-Brush $theme.faint
+        $x.Cursor = 'Hand'
+        $x.Tag = 'noDrag'
+        $x.HorizontalAlignment = 'Right'
+        $x.VerticalAlignment = 'Center'
+        $x.ToolTip = ('删掉 ' + $nm)
+        [System.Windows.Controls.Grid]::SetColumn($x, 4)
+        [void]$row.Children.Add($x)
+        $x.Add_MouseLeftButtonUp({
+            if ([string]::IsNullOrWhiteSpace($nm)) { return }
+            $status.Text = ('正在提权，删 ' + $nm + ' …')
+            $status.Foreground = New-Brush $theme.faint
+            $r = Invoke-PageFileChange 'del' $nm
+            $status.Text = Get-PageMsg $r
+            $status.Foreground = New-Brush $(if ($r -like 'ok|*') { $theme.muted } else { '#FF6B6B' })
+            Fill-PageBody $body $status | Out-Null
+        }.GetNewClosure())
+        [void]$body.Children.Add($row)
+    }
+
+    return $info
+}
+
+function Get-PageMsg([string]$r) {
+    if ($r -like 'ok|*') { return $r.Substring(3) }
+    if ($r -like 'err|*') { return $r.Substring(4) }
+    return $r
+}
+function Show-PageFileWindow {
+    $pw = New-Object System.Windows.Window
+    $pw.WindowStyle = 'None'
+    $pw.AllowsTransparency = $true
+    $pw.Background = 'Transparent'
+    $pw.Width = 600
+    $pw.Height = 524
+    $pw.WindowStartupLocation = 'CenterScreen'
+    $pw.Topmost = $true
+    $pw.ShowInTaskbar = $false
+    # 挂到主窗上：面板展开、或被阈值告警顶出来时，这一页也不会被压到下面
+    try { if ($script:win) { $pw.Owner = $script:win } } catch { }
+
+    $pgCard = New-Object System.Windows.Controls.Border
+    $pgCard.CornerRadius = '16'
+    $pgCard.Background = New-Brush $theme.background
+    $pgCard.BorderBrush = New-Brush $theme.border
+    $pgCard.BorderThickness = '1'
+    $pgCard.Padding = '24,18,24,16'
+    $pw.Content = $pgCard
+
+    $pgSp = New-Object System.Windows.Controls.StackPanel
+    $pgCard.Child = $pgSp
+
+    $title = New-Object System.Windows.Controls.TextBlock
+    $title.Text = '虚拟内存'
+    $title.FontFamily = 'Microsoft YaHei UI'
+    $title.FontSize = 17
+    $title.FontWeight = 'SemiBold'
+    $title.Foreground = New-Brush $theme.text
+    [void]$pgSp.Children.Add($title)
+
+    $sub = New-Object System.Windows.Controls.TextBlock
+    $sub.Text = '物理内存吃紧时页面文件顶上去。下面是系统报的数；改设置要提权一次，改完重启才重建。'
+    $sub.FontFamily = 'Microsoft YaHei UI'
+    $sub.FontSize = 11
+    $sub.Foreground = New-Brush $theme.muted
+    $sub.Margin = '0,6,0,10'
+    $sub.TextWrapping = 'Wrap'
+    [void]$pgSp.Children.Add($sub)
+
+    # 摘要 + 列表放在一个可重建的容器里，刷新时整体重画
+    $pgBody = New-Object System.Windows.Controls.StackPanel
+    # 盘多的时候列表会变长，套一层滚动的，别把底下的按钮挤出窗口
+    $pgScroll = New-Object System.Windows.Controls.ScrollViewer
+    $pgScroll.MaxHeight = 296
+    $pgScroll.VerticalScrollBarVisibility = 'Auto'
+    $pgScroll.HorizontalScrollBarVisibility = 'Disabled'
+    $pgScroll.Content = $pgBody
+    [void]$pgSp.Children.Add($pgScroll)
+
+
+
+    # 状态行先建出来：列表里的 × 删除按钮要能把结果写在上面
+    $pgStatus = New-Object System.Windows.Controls.TextBlock
+    $pgStatus.FontFamily = 'Microsoft YaHei UI'
+    $pgStatus.FontSize = 10.5
+    $pgStatus.Foreground = New-Brush $theme.faint
+    $pgStatus.TextWrapping = 'Wrap'
+    $pgStatus.Margin = '0,10,0,0'
+    $pgStatus.Text = '点「应用」会弹一次 UAC，确认后立刻写进系统；页面文件要重启才重建。'
+
+    $info0 = Fill-PageBody $pgBody $pgStatus
+
+    # ---- 编辑区 ----
+    $editCard = New-Object System.Windows.Controls.Border
+    $editCard.CornerRadius = '10'
+    $editCard.Background = New-Brush $theme.card
+    $editCard.BorderBrush = New-Brush $theme.border
+    $editCard.BorderThickness = '1'
+    $editCard.Padding = '14,10,14,11'
+    $editCard.Margin = '0,10,0,0'
+    $editSp = New-Object System.Windows.Controls.StackPanel
+    $editCard.Child = $editSp
+    [void]$pgSp.Children.Add($editCard)
+
+    $editTitle = New-Object System.Windows.Controls.TextBlock
+    $editTitle.Text = '改到哪个盘'
+    $editTitle.FontFamily = 'Microsoft YaHei UI'
+    $editTitle.FontSize = 11.5
+    $editTitle.Foreground = New-Brush $theme.muted
+    [void]$editSp.Children.Add($editTitle)
+
+    $driveRow = New-Object System.Windows.Controls.StackPanel
+    $driveRow.Orientation = 'Horizontal'
+    $driveRow.Margin = '0,7,0,0'
+    [void]$editSp.Children.Add($driveRow)
+
+    # 选中项放 hashtable：闭包对引用类型是共享的，写进去外面看得见
+    $state = @{ drive = '' }
+
+    $driveBtns = @{}
+    foreach ($d in $info0.drives) {
+        $b = New-Object System.Windows.Controls.Border
+        $b.CornerRadius = '7'
+        $b.Padding = '9,5'
+        $b.Margin = '0,0,6,0'
+        $b.Cursor = 'Hand'
+        $b.Tag = 'noDrag'
+        $b.Background = New-Brush $theme.input
+        $bt = New-Object System.Windows.Controls.TextBlock
+        $bt.FontFamily = 'Consolas'
+        $bt.FontSize = 11
+        $bt.Foreground = New-Brush $theme.muted
+        $bt.Text = ('{0} {1:0.0}G' -f $d.Letter.TrimEnd(':'), $d.FreeGB)
+        $b.Child = $bt
+        $b.ToolTip = ('{0} 总 {1:0.0} GB，剩 {2:0.00} GB' -f $d.Letter, $d.TotalGB, $d.FreeGB)
+        $driveBtns[$d.Letter] = $b
+        $dl = $d.Letter
+        $paintDrive = {
+            foreach ($k in $driveBtns.Keys) {
+                if ($k -eq $state.drive) {
+                    $driveBtns[$k].Background = New-Brush $theme.accent
+                    $driveBtns[$k].Child.Foreground = New-Brush '#FFFFFF'
+                } else {
+                    $driveBtns[$k].Background = New-Brush $theme.input
+                    $driveBtns[$k].Child.Foreground = New-Brush $theme.muted
+                }
+            }
+        }.GetNewClosure()
+        $b.Add_MouseLeftButtonUp({
+            $state.drive = $dl
+            & $paintDrive
+        }.GetNewClosure())
+        [void]$driveRow.Children.Add($b)
+    }
+
+    $inRow = New-Object System.Windows.Controls.StackPanel
+    $inRow.Orientation = 'Horizontal'
+    $inRow.Margin = '0,9,0,0'
+    [void]$editSp.Children.Add($inRow)
+
+
+
+    $lbI = New-Object System.Windows.Controls.TextBlock
+    $lbI.Text = '初始'
+    $lbI.FontFamily = 'Microsoft YaHei UI'
+    $lbI.FontSize = 11
+    $lbI.Foreground = New-Brush $theme.muted
+    $lbI.VerticalAlignment = 'Center'
+    $lbI.Margin = '0,0,6,0'
+    [void]$inRow.Children.Add($lbI)
+
+    $physMb = [int]($info0.physTotal * 1024)
+    $tbInit = New-MbBox $physMb
+    [void]$inRow.Children.Add($tbInit)
+
+    $lbM = New-Object System.Windows.Controls.TextBlock
+    $lbM.Text = '最大'
+    $lbM.FontFamily = 'Microsoft YaHei UI'
+    $lbM.FontSize = 11
+    $lbM.Foreground = New-Brush $theme.muted
+    $lbM.VerticalAlignment = 'Center'
+    $lbM.Margin = '10,0,6,0'
+    [void]$inRow.Children.Add($lbM)
+
+    $tbMax = New-MbBox ($physMb * 2)
+    [void]$inRow.Children.Add($tbMax)
+
+    $lbU = New-Object System.Windows.Controls.TextBlock
+    $lbU.Text = 'MB'
+    $lbU.FontFamily = 'Microsoft YaHei UI'
+    $lbU.FontSize = 10.5
+    $lbU.Foreground = New-Brush $theme.faint
+    $lbU.VerticalAlignment = 'Center'
+    $lbU.Margin = '6,0,0,0'
+    [void]$inRow.Children.Add($lbU)
+
+    $btnRec = New-Object System.Windows.Controls.Border
+    $btnRec.CornerRadius = '7'
+    $btnRec.Padding = '8,5'
+    $btnRec.Margin = '12,0,0,0'
+    $btnRec.Cursor = 'Hand'
+    $btnRec.Tag = 'noDrag'
+    $btnRec.Background = New-Brush $theme.input
+    $rt = New-Object System.Windows.Controls.TextBlock
+    $rt.Text = '按内存推荐'
+    $rt.FontFamily = 'Microsoft YaHei UI'
+    $rt.FontSize = 10.5
+    $rt.Foreground = New-Brush $theme.accent
+    $btnRec.Child = $rt
+    $btnRec.Add_MouseLeftButtonUp({
+        $tbInit.Text = [string]$physMb
+        $tbMax.Text = [string]($physMb * 2)
+    }.GetNewClosure())
+    [void]$inRow.Children.Add($btnRec)
+
+    $hint = New-Object System.Windows.Controls.TextBlock
+    $hint.FontFamily = 'Microsoft YaHei UI'
+    $hint.FontSize = 10
+    $hint.Foreground = New-Brush $theme.faint
+    $hint.TextWrapping = 'Wrap'
+    $hint.Margin = '0,7,0,0'
+    $hint.Text = ('这台机器 {0} GB 内存，按老规矩初始 ≈ 内存、最大 ≈ 两倍内存。设太小会在峰值时反复扩缩，设太大只是白占盘。' -f ('{0:0.0}' -f $info0.physTotal))
+    [void]$editSp.Children.Add($hint)
+
+    # ---- 底部：状态 + 三个动作 ----
+    [void]$pgSp.Children.Add($pgStatus)
+
+    $btnBar = New-Object System.Windows.Controls.StackPanel
+    $btnBar.Orientation = 'Horizontal'
+    $btnBar.HorizontalAlignment = 'Right'
+    $btnBar.Margin = '0,10,0,0'
+    [void]$pgSp.Children.Add($btnBar)
+
+
+
+    $bClose = New-FootBtn '关闭' $theme.input $theme.muted
+    $bClose.Add_MouseLeftButtonUp({ $pw.Close() }.GetNewClosure())
+    [void]$btnBar.Children.Add($bClose)
+
+    $bAuto = New-FootBtn '交回系统托管' $theme.input $theme.text
+    $bAuto.Add_MouseLeftButtonUp({
+        $pgStatus.Text = '正在提权…'
+        $r = Invoke-PageFileChange 'auto'
+        $pgStatus.Text = Get-PageMsg $r
+        $pgStatus.Foreground = New-Brush $(if ($r -like 'ok|*') { $theme.muted } else { '#FF6B6B' })
+        Fill-PageBody $pgBody $pgStatus | Out-Null
+    }.GetNewClosure())
+    [void]$btnBar.Children.Add($bAuto)
+
+    $bApply = New-FootBtn '应用' $theme.accent '#FFFFFF' 18
+    $bApply.Add_MouseLeftButtonUp({
+        if ([string]::IsNullOrWhiteSpace($state.drive)) {
+            $pgStatus.Text = '先选一个盘。'
+            $pgStatus.Foreground = New-Brush '#F0B429'
+            return
+        }
+        $iv = 0; $mx = 0
+        if (-not [int]::TryParse($tbInit.Text, [ref]$iv) -or -not [int]::TryParse($tbMax.Text, [ref]$mx)) {
+            $pgStatus.Text = '初始和最大都要填整数（MB）。'
+            $pgStatus.Foreground = New-Brush '#F0B429'
+            return
+        }
+        if ($iv -lt 16) { $pgStatus.Text = '初始别小于 16 MB，系统会拒。'; $pgStatus.Foreground = New-Brush '#F0B429'; return }
+        if ($mx -lt $iv) { $pgStatus.Text = '最大不能小于初始。'; $pgStatus.Foreground = New-Brush '#F0B429'; return }
+        if ($mx -gt 131072) { $pgStatus.Text = '最大超过 128 GB，Windows 不认。'; $pgStatus.Foreground = New-Brush '#F0B429'; return }
+        $pgStatus.Text = '正在提权…'
+        $pgStatus.Foreground = New-Brush $theme.faint
+        $r = Invoke-PageFileChange 'set' $state.drive $iv $mx
+        $pgStatus.Text = Get-PageMsg $r
+        $pgStatus.Foreground = New-Brush $(if ($r -like 'ok|*') { $theme.muted } else { '#FF6B6B' })
+        Fill-PageBody $pgBody $pgStatus | Out-Null
+    }.GetNewClosure())
+    [void]$btnBar.Children.Add($bApply)
+
+    # 危险入口：留一个，但不放在按钮行里
+    $bNone = New-Object System.Windows.Controls.TextBlock
+    $bNone.Text = '不要页面文件（物理内存一满就直接失败，确认机器扛得住再用）'
+    $bNone.FontFamily = 'Microsoft YaHei UI'
+    $bNone.FontSize = 10
+    $bNone.Foreground = New-Brush $theme.faint
+    $bNone.TextWrapping = 'Wrap'
+    $bNone.Cursor = 'Hand'
+    $bNone.Margin = '0,5,0,0'
+    $bNone.Add_MouseLeftButtonUp({
+        $pgStatus.Text = '正在提权…'
+        $r = Invoke-PageFileChange 'none'
+        $pgStatus.Text = Get-PageMsg $r
+        $pgStatus.Foreground = New-Brush $(if ($r -like 'ok|*') { $theme.muted } else { '#FF6B6B' })
+        Fill-PageBody $pgBody $pgStatus | Out-Null
+    }.GetNewClosure())
+    [void]$pgSp.Children.Insert(4, $bNone)
+
+    # 调试口：设 TP_SHOWPAGE=1 启动时直接弹这一页出图
+    if ($env:TP_SHOWPAGE) {
+        $pw.Dispatcher.BeginInvoke([Action]{
+            try {
+                Start-Sleep -Milliseconds 400
+                $shot = $env:TP_SHOT
+                if ($shot) {
+                    # 出图用：窗口底色换成不透明，否则透明区会把底层画面一起抓进来
+                    $pw.Background = New-Brush '#0E0F11'
+                    $pgCard.Background = New-Brush '#0E0F11'
+                    $pw.UpdateLayout()
+                    $w = [int]$pw.ActualWidth
+                    $h2 = [int]$pw.ActualHeight
+                    $bmp = New-Object System.Windows.Media.Imaging.RenderTargetBitmap(
+                        ($w * 2), ($h2 * 2), 192, 192,
+                        [System.Windows.Media.PixelFormats]::Pbgra32)
+                    $bmp.Render($pw)
+                    $enc = New-Object System.Windows.Media.Imaging.PngBitmapEncoder
+                    $enc.Frames.Add([System.Windows.Media.Imaging.BitmapFrame]::Create($bmp))
+                    $fs = [IO.File]::Create($shot)
+                    $enc.Save($fs); $fs.Close()
+                    Write-Trace ('pageshot -> ' + $shot)
+                }
+                # 顺手把这一页的文字树写进日志：出图通道不可用时（远程会话、别人机器）
+                # 靠它核对内容是否齐全，比看像素可靠
+                try {
+                    $lines = New-Object System.Collections.ArrayList
+                    $walk = {
+                        param($el, $ind)
+                        if ($el -is [System.Windows.Controls.TextBlock]) { [void]$lines.Add($ind + $el.Text) }
+                        elseif ($el -is [System.Windows.Controls.TextBox]) { [void]$lines.Add($ind + '[' + $el.Text + ']') }
+                        # Border 装的是 Child（单个），不是 Children；只走 Children 会漏掉整张摘要卡
+                        if ($el -is [System.Windows.Controls.Border] -and $el.Child) { & $walk $el.Child $ind }
+                        if ($el.Children) { foreach ($ch in $el.Children) { & $walk $ch ($ind + '  ') } }
+                    }
+                    & $walk $pgSp ''
+                    Write-Trace ("pagedump`r`n" + ($lines -join "`r`n"))
+                } catch { Write-Trace ('pagedump error: ' + $_.Exception.Message) }
+            } catch { Write-Trace ('pageshot error: ' + $_.Exception.Message) }
+        }, [System.Windows.Threading.DispatcherPriority]::Background) | Out-Null
+    }
+
+    [void]$pw.ShowDialog()
+}
+
 # ---------------------------------------------------------------- 流量历史
 # 这是 TrafficMonitor 里 history_traffic.dat 那一块。它按天攒、按周看，
 # 还能在线性/对数之间切——对数是为了让"某一天特别大"不把其余的天压成一条线。
@@ -6219,4 +7018,13 @@ $win.Add_Deactivated({
     $script:blurTimer.Start()
 })
 Write-Trace ("showing (icon cache: hit={0} miss={1})" -f $script:iconHits, $script:iconMiss)
-[void]$win.ShowDialog()
+if ($env:TP_SHOWPAGE) {
+    # 出图专用：Show() 让主窗真渲染一次（ContentRendered 才会触发），再同步弹虚拟内存页。
+    # 平时走 ShowDialog，这一条只在设了 TP_SHOWPAGE 时替换掉。
+    $win.Show()
+    try { Show-PageFileWindow } catch {
+        Write-Trace ('pagewin error: ' + $_.Exception.Message + ' @ ' + $_.ScriptStackTrace)
+    }
+} else {
+    [void]$win.ShowDialog()
+}

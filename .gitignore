@@ -21,3 +21,4 @@ build/app.ico
 dist/config.json
 dist/panel.log
 dist/*.bak
+dist/panel.log.*

@@ -24,7 +24,9 @@ $here = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvoca
 # 设了 TOOLSPANEL_HOME 就以它为准；直接跑脚本时该变量为空，行为与原来一致。
 $configRoot = if ($env:TOOLSPANEL_HOME) { $env:TOOLSPANEL_HOME } else { $here }
 $cfgPath = Join-Path $configRoot 'config.json'
-$script:version = '1.8.0'
+$script:version = '1.9.0'
+# 脚本自己的路径：提权重启时要按原样再拉一遍（exe 里跑时 $PSCommandPath 指向释放出来的 runtime\panel.ps1）
+$script:selfPath = $PSCommandPath
 # 保存后自动重启时置 true，避免关窗回调把「正在退出」误当成用户拖过窗口
 $script:restarting = $false
 
@@ -163,6 +165,8 @@ $script:featWinkey    = Get-Feat 'winkey'    $true
 $script:featMonitor   = Get-Feat 'monitor'   $true
 $script:featSysswitch = Get-Feat 'sysswitch' $true
 $script:featBoost     = Get-Feat 'boost'     $true
+# 网速是独立一档：只想要 CPU/内存的人不该被迫看两个一直在跳的数字
+$script:featNet       = Get-Feat 'net'       $true
 
 $winmCfg = $cfg.winmode
 if ($null -eq $winmCfg) { $winmCfg = [pscustomobject]@{ menuWidth = 640; gap = 16; margin = 24 } }
@@ -231,6 +235,52 @@ namespace TP2 {
         [DllImport("kernel32.dll")] public static extern IntPtr OpenProcess(int access, bool inherit, int pid);
         [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr h);
         [DllImport("psapi.dll")] public static extern bool EmptyWorkingSet(IntPtr h);
+
+        // 内存三段：物理 / 提交(页面文件) / 内核工作集。GetPerformanceInfo 一次给全，
+        // 单位都是"页"，要乘 PageSize 才是字节。
+        [StructLayout(LayoutKind.Sequential)]
+        public class PERFINFO {
+            public uint   cb;
+            public IntPtr CommitTotal;
+            public IntPtr CommitLimit;
+            public IntPtr CommitPeak;
+            public IntPtr PhysicalTotal;
+            public IntPtr PhysicalAvailable;
+            public IntPtr SystemCache;
+            public IntPtr KernelTotal;
+            public IntPtr KernelPaged;
+            public IntPtr KernelNonpaged;
+            public IntPtr PageSize;
+            public IntPtr HandleCount;
+            public IntPtr ProcessCount;
+            public IntPtr ThreadCount;
+            public PERFINFO() { cb = (uint)Marshal.SizeOf(typeof(PERFINFO)); }
+        }
+        [DllImport("psapi.dll", SetLastError = true)]
+        public static extern bool GetPerformanceInfo([In, Out] PERFINFO p, uint cb);
+
+        // 深度清理要提权：待机列表、文件缓存都不开放给普通账户
+        [DllImport("advapi32.dll", SetLastError = true)]
+        public static extern bool OpenProcessToken(IntPtr h, uint access, out IntPtr token);
+        [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        public static extern bool LookupPrivilegeValue(string sys, string name, ref LUID luid);
+        [DllImport("advapi32.dll", SetLastError = true)]
+        public static extern bool AdjustTokenPrivileges(IntPtr token, bool disableAll, ref TOKEN_PRIV newState, int len, IntPtr prev, IntPtr retLen);
+        [DllImport("ntdll.dll")]
+        public static extern int NtSetSystemInformation(int cls, ref int info, int len);
+        [DllImport("kernel32.dll")]
+        public static extern IntPtr GetCurrentProcess();
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool SetSystemFileCacheSize(IntPtr min, IntPtr max, uint flags);
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct LUID { public uint Low; public int High; }
+        [StructLayout(LayoutKind.Sequential)]
+        public struct TOKEN_PRIV {
+            public uint Count;
+            public LUID Luid;
+            public uint Attr;
+        }
     }
 
     public static class Watch {
@@ -350,11 +400,115 @@ namespace TP2 {
             Running = false;
         }
     }
+
+    // 实时网速。取所有 Up 状态的非回环接口的累计字节，两次采样相减。
+    // 不用 WMI / 性能计数器：那两条路一次要几十毫秒，1 秒一采就白烧 CPU。
+    public static class Net {
+        public static double KBIn = 0;
+        public static double KBOut = 0;
+        public static long TotalIn = 0;
+        public static long TotalOut = 0;
+        public static bool Ready = false;
+
+        static long lastIn = -1;
+        static long lastOut = -1;
+        static int lastTick = 0;
+
+        public static void Sample() {
+            long inb = 0, outb = 0;
+            try {
+                System.Net.NetworkInformation.NetworkInterface[] all =
+                    System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces();
+                foreach (System.Net.NetworkInformation.NetworkInterface ni in all) {
+                    if (ni.OperationalStatus != System.Net.NetworkInformation.OperationalStatus.Up) continue;
+                    if (ni.NetworkInterfaceType == System.Net.NetworkInformation.NetworkInterfaceType.Loopback) continue;
+                    System.Net.NetworkInformation.IPv4InterfaceStatistics st = ni.GetIPv4Statistics();
+                    inb += st.BytesReceived;
+                    outb += st.BytesSent;
+                }
+            } catch { return; }
+
+            int now = Environment.TickCount;
+            if (lastIn >= 0) {
+                double sec = (now - lastTick) / 1000.0;
+                if (sec <= 0) sec = 1;
+                long di = inb - lastIn;
+                long doo = outb - lastOut;
+                // 接口掉线重连时累计值会归零，差值变负，这一拍按 0 算而不是负速度
+                if (di < 0) di = 0;
+                if (doo < 0) doo = 0;
+                KBIn = di / 1024.0 / sec;
+                KBOut = doo / 1024.0 / sec;
+                TotalIn += di;
+                TotalOut += doo;
+                Ready = true;
+            }
+            lastIn = inb; lastOut = outb; lastTick = now;
+        }
+    }
+
+    // 深度清理。普通账户能做的只有回收工作集（Boost）；下面这两档都要先拿到特权，
+    // 拿不到就明确返回 false，让界面说"需要管理员"，而不是假装清过了。
+    public static class Deep {
+        const uint TOKEN_ADJUST_PRIVILEGES = 0x0020;
+        const uint TOKEN_QUERY = 0x0008;
+        const uint SE_PRIVILEGE_ENABLED = 0x0002;
+
+        public static bool IsAdmin() {
+            try {
+                System.Security.Principal.WindowsIdentity id =
+                    System.Security.Principal.WindowsIdentity.GetCurrent();
+                System.Security.Principal.WindowsPrincipal p =
+                    new System.Security.Principal.WindowsPrincipal(id);
+                return p.IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator);
+            } catch { return false; }
+        }
+
+        static bool Enable(string name) {
+            IntPtr tok = IntPtr.Zero;
+            try {
+                if (!Sys.OpenProcessToken(Sys.GetCurrentProcess(),
+                        TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, out tok)) return false;
+                Sys.LUID luid = new Sys.LUID();
+                if (!Sys.LookupPrivilegeValue(null, name, ref luid)) return false;
+                Sys.TOKEN_PRIV tp = new Sys.TOKEN_PRIV();
+                tp.Count = 1;
+                tp.Luid = luid;
+                tp.Attr = SE_PRIVILEGE_ENABLED;
+                if (!Sys.AdjustTokenPrivileges(tok, false, ref tp, 0, IntPtr.Zero, IntPtr.Zero)) return false;
+                // 权限名对但没分到（非管理员）时 API 仍返回成功，必须再看 LastError
+                return Marshal.GetLastWin32Error() == 0;
+            } catch { return false; } finally {
+                if (tok != IntPtr.Zero) { try { Sys.CloseHandle(tok); } catch { } }
+            }
+        }
+
+        // 4 = MemoryPurgeStandbyList。把待机列表里的干净页直接丢掉，
+        // 这些页本来就只是缓存，丢了不影响任何进程。
+        public static bool PurgeStandby() {
+            if (!Enable("SeProfileSingleProcessPrivilege")) return false;
+            int cmd = 4;
+            return Sys.NtSetSystemInformation(0x50, ref cmd, 4) == 0;
+        }
+
+        // 把系统文件缓存压到最小再放开。(0,0) 是"立刻清空"，(-1,-1) 是恢复自动管理。
+        // 副作用是接下来几秒读盘会变慢，所以界面上单独一个按钮，不塞进一键清理。
+        public static bool FlushFileCache() {
+            if (!Enable("SeIncreaseQuotaPrivilege")) return false;
+            try {
+                bool ok = Sys.SetSystemFileCacheSize(IntPtr.Zero, IntPtr.Zero, 0);
+                Sys.SetSystemFileCacheSize(new IntPtr(-1), new IntPtr(-1), 0);
+                return ok;
+            } catch { return false; }
+        }
+    }
 }
 '@
     $script:nativeOk = $true
+    Write-Trace 'native add-type ok'
 } catch {
     Write-Trace ('native add-type failed: ' + $_.Exception.Message)
+    if ($_.Exception.InnerException) { Write-Trace ('  inner: ' + $_.Exception.InnerException.Message) }
 }
 
 # 光标位置用 WinForms 的 Cursor.Position 取，比自己 P/Invoke GetCursorPos 少一层 out 参数处理
@@ -652,12 +806,19 @@ $xamlTemplate = @'
                   VerticalAlignment="Center" Margin="0,1,5,0"/>
           <TextBlock x:Name="StatCpu" FontFamily="Consolas" FontSize="10.5" Foreground="@@FAINT@@"
                      VerticalAlignment="Center" Text="--"/>
-          <TextBlock Text="·" FontFamily="Consolas" FontSize="10.5" Foreground="@@FAINT@@"
+          <TextBlock x:Name="StatCpuSep" Text="·" FontFamily="Consolas" FontSize="10.5" Foreground="@@FAINT@@"
                      Margin="5,0" VerticalAlignment="Center"/>
           <Border x:Name="StatMemDot" Width="4" Height="4" CornerRadius="2" Background="@@G2@@"
                   VerticalAlignment="Center" Margin="0,1,5,0"/>
           <TextBlock x:Name="StatMem" FontFamily="Consolas" FontSize="10.5" Foreground="@@FAINT@@"
                      VerticalAlignment="Center" Text="--"/>
+          <!-- 网速：跟着 CPU/内存后面，两块都是可选，各自关掉只影响自己 -->
+          <TextBlock x:Name="StatNetDot" Text="·" FontFamily="Consolas" FontSize="10.5"
+                     Foreground="@@FAINT@@" Margin="5,0" VerticalAlignment="Center" Visibility="Collapsed"/>
+          <TextBlock x:Name="StatNetDown" FontFamily="Consolas" FontSize="10.5" Foreground="@@MUTED@@"
+                     VerticalAlignment="Center" Text="↓--" Visibility="Collapsed"/>
+          <TextBlock x:Name="StatNetUp" FontFamily="Consolas" FontSize="10.5" Foreground="@@FAINT@@"
+                     Margin="7,0,0,0" VerticalAlignment="Center" Text="↑--" Visibility="Collapsed"/>
         </StackPanel>
         <TextBlock x:Name="IslandHint" Grid.Column="6" Text="展开 ⌄" FontFamily="Microsoft YaHei UI" FontSize="11"
                    Foreground="@@FAINT@@" VerticalAlignment="Center"/>
@@ -792,6 +953,8 @@ $panelW = [Math]::Min([double]$winCfg.width,  $wa.Width  * [double]$winCfg.maxSc
 $panelH = [Math]::Min([double]$winCfg.height, $wa.Height * [double]$winCfg.maxScreenRatio)
 # 460 是给「标题 + 计数 + CPU/内存 + 时钟 + 热键提示」并排留的宽度
 $islandW = 460.0
+# 网速多一段 ↓↑ 要 90 左右；宁可整条变宽，也不把标题挤成省略号
+if ($script:featNet) { $islandW = 556.0 }
 $islandH = 48.0
 $islandR = 24.0
 # 两态都贴屏幕顶部居中；展开时只向下长、向两侧撑开，顶部不动
@@ -848,7 +1011,11 @@ $islandStat  = $win.FindName('IslandStat')
 $statCpu     = $win.FindName('StatCpu')
 $statMem     = $win.FindName('StatMem')
 $statCpuDot  = $win.FindName('StatCpuDot')
+$statCpuSep  = $win.FindName('StatCpuSep')
 $statMemDot  = $win.FindName('StatMemDot')
+$statNetDot  = $win.FindName('StatNetDot')
+$statNetDown = $win.FindName('StatNetDown')
+$statNetUp   = $win.FindName('StatNetUp')
 $body   = $win.FindName('Body')
 $search = $win.FindName('Search')
 $hint   = $win.FindName('Hint')
@@ -2373,14 +2540,22 @@ $miBoost = New-Object System.Windows.Controls.MenuItem
 $miBoost.Header = '立即加速'
 $miBoost.Template = $miTpl
 if ($script:featBoost) { [void]$islandCtx.Items.Insert(1, $miBoost) }
-$miBoost.Add_Click({
+$miBoost.Add_Click(({
     Write-Trace 'boost manual'
     if (Invoke-Boost) {
         $script:boostNote = '加速中'
         $script:boostNoteAt = Get-Date
     }
     try { Update-Stat } catch { }
-})
+}).GetNewClosure())
+
+# 系统状态：三段内存 + 网速 + 分档清理。跟「系统占用」「网速」两个显示开关绑定——
+# 两个都关掉时，这块没有意义，菜单里也不出现。
+$miSys = New-Object System.Windows.Controls.MenuItem
+$miSys.Header = '系统状态…'
+$miSys.Template = $miTpl
+$miSys.Add_Click({ Show-SysStatus })
+if ($script:featMonitor -or $script:featNet) { [void]$islandCtx.Items.Insert(1, $miSys) }
 
 # ---------------------------------------------------------------- 功能开关
 # 每一项都能单独关掉，关掉就等于这个功能不存在：
@@ -2392,6 +2567,7 @@ $script:featDraft = [ordered]@{
     autostart = $script:featAutostart
     winkey    = $script:featWinkey
     monitor   = $script:featMonitor
+    net       = $script:featNet
     sysswitch = $script:featSysswitch
     boost     = $script:featBoost
 }
@@ -2399,7 +2575,8 @@ $script:featDraft = [ordered]@{
 $featMeta = @(
     [pscustomobject]@{ Key = 'autohide';  Label = '屏幕边缘隐藏'; Desc = '鼠标离开后胶囊沉到屏幕外，只留一条边；碰到屏幕顶边滑回来' }
     [pscustomobject]@{ Key = 'clock';     Label = '收起态显示时间'; Desc = '胶囊右侧带一个 HH:mm，每 10 秒跟一次系统时间' }
-    [pscustomobject]@{ Key = 'monitor';   Label = '系统占用';     Desc = '胶囊上显示 CPU 与内存占用，过 80% 转红；3 秒采一次' }
+    [pscustomobject]@{ Key = 'monitor';   Label = '系统占用';     Desc = '胶囊上显示 CPU 与内存占用，过 80% 转红；单开是 3 秒一拍，跟网速一起时提到 1 秒' }
+    [pscustomobject]@{ Key = 'net';       Label = '实时网速';     Desc = '胶囊上多一段 ↓ ↑ 上下行；开它时整条胶囊加宽，采样改为 1 秒一拍' }
     [pscustomobject]@{ Key = 'boost';     Label = '电脑加速';     Desc = '内存过 85% 自动回收各进程工作集，回收量临时显示在胶囊上；关掉就完全不动手' }
     [pscustomobject]@{ Key = 'hotkey';    Label = '全局热键';     Desc = 'Ctrl + Alt + Space，任意窗口下都能唤起或收起' }
     [pscustomobject]@{ Key = 'winkey';    Label = 'Win 键伴生';   Desc = '按一下 Win，面板贴到开始菜单右边一起出现；开始菜单收走它也跟着收' }
@@ -2456,7 +2633,7 @@ function Show-FeatureWindow {
     $fw.AllowsTransparency = $true
     $fw.Background = 'Transparent'
     $fw.Width = 480
-    $fw.Height = 546
+    $fw.Height = 604
     $fw.WindowStartupLocation = 'CenterScreen'
     $fw.Topmost = $true
     $fw.ShowInTaskbar = $false
@@ -2612,7 +2789,7 @@ function Show-FeatureWindow {
         try {
             $raw = [IO.File]::ReadAllText($cfgPath, [Text.Encoding]::UTF8) | ConvertFrom-Json
             $featObj = [ordered]@{}
-            foreach ($k in @('autohide', 'clock', 'monitor', 'boost', 'hotkey', 'winkey', 'sysswitch', 'autostart')) {
+            foreach ($k in @('autohide', 'clock', 'monitor', 'net', 'boost', 'hotkey', 'winkey', 'sysswitch', 'autostart')) {
                 $featObj[$k] = [bool]$script:featDraft[$k]
             }
             $raw | Add-Member -NotePropertyName features -NotePropertyValue ([pscustomobject]$featObj) -Force
@@ -2668,6 +2845,440 @@ function Show-FeatureWindow {
     [void]$fw.ShowDialog()
 }
 $miFeatures.Add_Click({ Show-FeatureWindow })
+
+# ---------------------------------------------------------------- 系统状态
+# 一张卡片看清三件事：物理内存吃多少、提交量顶到哪、内核占了多少；
+# 外加实时上下行和分档清理。数值全部来自 GlobalMemoryStatusEx / GetPerformanceInfo，
+# 和任务管理器同源，不自造"可用""总计"这类口径。
+function New-MetricBlock {
+    param([string]$Label, [string]$Accent)
+
+    $card = New-Object System.Windows.Controls.Border
+    $card.CornerRadius = '10'
+    $card.Background = New-Brush $theme.card
+    $card.BorderBrush = New-Brush $theme.border
+    $card.BorderThickness = '1'
+    $card.Padding = '14,9,14,10'
+    $card.Margin = '0,0,0,9'
+
+    $sp = New-Object System.Windows.Controls.StackPanel
+    $card.Child = $sp
+
+    $head = New-Object System.Windows.Controls.Grid
+    $c0 = New-Object System.Windows.Controls.ColumnDefinition
+    $c0.Width = '*'
+    $c1 = New-Object System.Windows.Controls.ColumnDefinition
+    $c1.Width = 'Auto'
+    [void]$head.ColumnDefinitions.Add($c0)
+    [void]$head.ColumnDefinitions.Add($c1)
+
+    $name = New-Object System.Windows.Controls.TextBlock
+    $name.Text = $Label
+    $name.FontFamily = 'Microsoft YaHei UI'
+    $name.FontSize = 11.5
+    $name.Foreground = New-Brush $theme.muted
+    [System.Windows.Controls.Grid]::SetColumn($name, 0)
+    [void]$head.Children.Add($name)
+
+    $pct = New-Object System.Windows.Controls.TextBlock
+    $pct.FontFamily = 'Consolas'
+    $pct.FontSize = 15
+    $pct.Foreground = New-Brush $Accent
+    $pct.Text = '--'
+    [System.Windows.Controls.Grid]::SetColumn($pct, 1)
+    [void]$head.Children.Add($pct)
+
+    [void]$sp.Children.Add($head)
+
+    # 轨道 + 填充条。固定 460 宽，窗口尺寸不变，免得每次刷新触发布局
+    $track = New-Object System.Windows.Controls.Border
+    $track.Height = 4
+    $track.CornerRadius = '2'
+    $track.Background = New-Brush $theme.input
+    $track.Margin = '0,7,0,7'
+    $track.HorizontalAlignment = 'Left'
+    $track.Width = 460
+    [void]$sp.Children.Add($track)
+
+    $fill = New-Object System.Windows.Controls.Border
+    $fill.Height = 4
+    $fill.CornerRadius = '2'
+    $fill.Background = New-Brush $Accent
+    $fill.HorizontalAlignment = 'Left'
+    $fill.Width = 0
+    $fill.Margin = '0,-11,0,7'
+    [void]$sp.Children.Add($fill)
+
+    $det = New-Object System.Windows.Controls.TextBlock
+    $det.FontFamily = 'Microsoft YaHei UI'
+    $det.FontSize = 10.5
+    $det.Foreground = New-Brush $theme.faint
+    $det.Text = ' '
+    [void]$sp.Children.Add($det)
+
+    return [pscustomobject]@{ Card = $card; Pct = $pct; Detail = $det; Fill = $fill }
+}
+
+function Format-GB([double]$bytes) {
+    if ($bytes -lt 0) { return '--' }
+    $gb = $bytes / 1GB
+    if ($gb -ge 10) { return ('{0:0.0} GB' -f $gb) }
+    return ('{0:0.00} GB' -f $gb)
+}
+
+# 累计流量这种小数目用 GB 会一律显示 0.00，不到 1 GB 就换 MB
+function Format-Vol([double]$bytes) {
+    if ($bytes -lt 0) { return '--' }
+    if ($bytes -ge 1GB) { return (Format-GB $bytes) }
+    if ($bytes -ge 1MB) { return ('{0:0} MB' -f ($bytes / 1MB)) }
+    return ('{0:0} KB' -f ($bytes / 1KB))
+}
+
+function Show-SysStatus {
+    $sw = New-Object System.Windows.Window
+    $sw.WindowStyle = 'None'
+    $sw.AllowsTransparency = $true
+    $sw.Background = 'Transparent'
+    $sw.Width = 520
+    $sw.Height = 556
+    $sw.WindowStartupLocation = 'CenterScreen'
+    $sw.Topmost = $true
+    $sw.ShowInTaskbar = $false
+
+    $card = New-Object System.Windows.Controls.Border
+    $card.CornerRadius = '16'
+    $card.Background = New-Brush $theme.background
+    $card.BorderBrush = New-Brush $theme.border
+    $card.BorderThickness = '1'
+    $card.Padding = '24,20,24,18'
+    $sw.Content = $card
+
+    $sp = New-Object System.Windows.Controls.StackPanel
+    $card.Child = $sp
+
+    $title = New-Object System.Windows.Controls.TextBlock
+    $title.Text = '系统状态'
+    $title.FontFamily = 'Microsoft YaHei UI'
+    $title.FontSize = 17
+    $title.FontWeight = 'SemiBold'
+    $title.Foreground = New-Brush $theme.text
+    [void]$sp.Children.Add($title)
+
+    $sub = New-Object System.Windows.Controls.TextBlock
+    $sub.Text = '每一格都来自系统自己的计数，1 秒刷新一次。'
+    $sub.FontFamily = 'Microsoft YaHei UI'
+    $sub.FontSize = 11.5
+    $sub.Foreground = New-Brush $theme.muted
+    $sub.Margin = '0,6,0,14'
+    [void]$sp.Children.Add($sub)
+
+    $mPhys   = New-MetricBlock '物理内存' $theme.accent
+    $mCommit = New-MetricBlock '提交量 / 页面文件' $theme.accent
+    $mKern   = New-MetricBlock '内核与系统缓存' '#8C6BFF'
+    [void]$sp.Children.Add($mPhys.Card)
+    [void]$sp.Children.Add($mCommit.Card)
+    [void]$sp.Children.Add($mKern.Card)
+
+    # 网络不画进度条：带宽没有"用满 100%"这回事，档位是运营商定的
+    $netCard = New-Object System.Windows.Controls.Border
+    $netCard.CornerRadius = '10'
+    $netCard.Background = New-Brush $theme.card
+    $netCard.BorderBrush = New-Brush $theme.border
+    $netCard.BorderThickness = '1'
+    $netCard.Padding = '14,9,14,10'
+    $netCard.Margin = '0,0,0,12'
+    $netSp = New-Object System.Windows.Controls.StackPanel
+    $netCard.Child = $netSp
+
+    $netHead = New-Object System.Windows.Controls.Grid
+    $nc0 = New-Object System.Windows.Controls.ColumnDefinition
+    $nc0.Width = 'Auto'
+    $nc1 = New-Object System.Windows.Controls.ColumnDefinition
+    $nc1.Width = '*'
+    $nc2 = New-Object System.Windows.Controls.ColumnDefinition
+    $nc2.Width = 'Auto'
+    [void]$netHead.ColumnDefinitions.Add($nc0)
+    [void]$netHead.ColumnDefinitions.Add($nc1)
+    [void]$netHead.ColumnDefinitions.Add($nc2)
+
+    $netName = New-Object System.Windows.Controls.TextBlock
+    $netName.Text = '网络'
+    $netName.FontFamily = 'Microsoft YaHei UI'
+    $netName.FontSize = 11.5
+    $netName.Foreground = New-Brush $theme.muted
+    $netName.VerticalAlignment = 'Center'
+    [System.Windows.Controls.Grid]::SetColumn($netName, 0)
+    [void]$netHead.Children.Add($netName)
+
+    $netNow = New-Object System.Windows.Controls.TextBlock
+    $netNow.FontFamily = 'Consolas'
+    $netNow.FontSize = 15
+    $netNow.Foreground = New-Brush '#2FD4A0'
+    $netNow.Text = '↓ --    ↑ --'
+    $netNow.HorizontalAlignment = 'Right'
+    $netName.VerticalAlignment = 'Center'
+    [System.Windows.Controls.Grid]::SetColumn($netNow, 2)
+    [void]$netHead.Children.Add($netNow)
+    [void]$netSp.Children.Add($netHead)
+
+    $netTotal = New-Object System.Windows.Controls.TextBlock
+    $netTotal.FontFamily = 'Microsoft YaHei UI'
+    $netTotal.FontSize = 10.5
+    $netTotal.Foreground = New-Brush $theme.faint
+    $netTotal.Margin = '0,6,0,0'
+    $netTotal.Text = '本次运行累计 --'
+    [void]$netSp.Children.Add($netTotal)
+    [void]$sp.Children.Add($netCard)
+
+    # ---- 三个清理档位 ----
+    $btnRow = New-Object System.Windows.Controls.StackPanel
+    $btnRow.Orientation = 'Horizontal'
+    $btnRow.Margin = '0,2,0,0'
+
+    $mkBtn = {
+        param([string]$Text, [string]$Bg, [string]$Fg, [bool]$Danger)
+        $b = New-Object System.Windows.Controls.Border
+        $b.CornerRadius = '9'
+        $b.Padding = '13,7'
+        $b.Margin = '0,0,8,0'
+        $b.Background = New-Brush $Bg
+        $b.Cursor = 'Hand'
+        $b.Tag = 'noDrag'
+        $t = New-Object System.Windows.Controls.TextBlock
+        $t.Text = $Text
+        $t.FontFamily = 'Microsoft YaHei UI'
+        $t.FontSize = 11.5
+        $t.Foreground = New-Brush $Fg
+        $b.Child = $t
+        return $b
+    }
+
+    $isAdmin = $false
+    if ($script:nativeOk) { try { $isAdmin = [TP2.Deep]::IsAdmin() } catch { } }
+
+    $btnWork = & $mkBtn '回收工作集' $theme.accent '#FFFFFF' $false
+    $btnStandby = & $mkBtn '清待机列表' $(if ($isAdmin) { $theme.card } else { $theme.input }) $(if ($isAdmin) { $theme.text } else { $theme.faint }) $true
+    $btnCache = & $mkBtn '清文件缓存' $(if ($isAdmin) { $theme.card } else { $theme.input }) $(if ($isAdmin) { $theme.text } else { $theme.faint }) $true
+    [void]$btnRow.Children.Add($btnWork)
+    [void]$btnRow.Children.Add($btnStandby)
+    [void]$btnRow.Children.Add($btnCache)
+    [void]$sp.Children.Add($btnRow)
+
+    $tip = New-Object System.Windows.Controls.TextBlock
+    $tip.FontFamily = 'Microsoft YaHei UI'
+    $tip.FontSize = 10.5
+    $tip.Foreground = New-Brush $theme.faint
+    $tip.Margin = '0,9,0,0'
+    $tip.TextWrapping = 'Wrap'
+    $tip.Text = if ($isAdmin) {
+        '三档都能用。待机列表是纯缓存页，丢了不影响任何进程；文件缓存清完接下来几秒读盘会慢一点。'
+    } else {
+        '当前不是管理员：只有「回收工作集」可用。后两档要动内核内存管理，Windows 不给普通账户这个权限。'
+    }
+    [void]$sp.Children.Add($tip)
+
+    # 后两档要管理员。不开后门、不弹"请自行以管理员运行"的说明书，
+    # 直接在这里给一个能点的入口：提权重启，旧的这份自己退掉，免得两个胶囊叠着。
+    if (-not $isAdmin) {
+        $relink = New-Object System.Windows.Controls.TextBlock
+        $relink.FontFamily = 'Microsoft YaHei UI'
+        $relink.FontSize = 10.5
+        $relink.Foreground = New-Brush $theme.accent
+        $relink.Margin = '0,5,0,0'
+        $relink.Cursor = 'Hand'
+        $relink.Text = '→ 以管理员身份重启面板，解锁后两档'
+        $script:relaunchSelf = {
+            try {
+                $exe = $env:TOOLSPANEL_EXE
+                if ($exe -and (Test-Path -LiteralPath $exe)) {
+                    Start-Process -FilePath $exe -Verb RunAs
+                } else {
+                    Start-Process -FilePath 'powershell.exe' -Verb RunAs -ArgumentList @(
+                        '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $script:selfPath)
+                }
+                Write-Trace 'relaunch as admin'
+                $script:quitting = $true
+                $script:win.Close()
+            } catch {
+                Write-Trace ('relaunch failed: ' + $_.Exception.Message)
+                $msg.Text = '提权被取消了，后两档仍旧不可用。'
+            }
+        }
+        $relink.Add_MouseLeftButtonUp({
+            & $script:relaunchSelf
+        }.GetNewClosure())
+        [void]$sp.Children.Add($relink)
+    }
+
+    $msg = New-Object System.Windows.Controls.TextBlock
+    $msg.FontFamily = 'Microsoft YaHei UI'
+    $msg.FontSize = 11
+    $msg.Foreground = New-Brush $theme.accent
+    $msg.Margin = '0,8,0,0'
+    $msg.Text = ' '
+    [void]$sp.Children.Add($msg)
+
+    # ---- 刷新 ----
+    $refresh = {
+        # 不先看 nativeOk：那个标志只是给别处省事的开关，真出错这里自己记日志，
+        # 免得标志出问题时整块界面变成一排 "--" 又查不出原因
+        try {
+            $pi = New-Object 'TP2.Sys+PERFINFO'
+            $okPi = [TP2.Sys]::GetPerformanceInfo($pi, $pi.cb)
+            if (-not $okPi) { Write-Trace ('sys refresh: perfinfo false cb=' + $pi.cb) } else {
+            $ps2 = [int64]$pi.PageSize
+            $physTotal = [int64]$pi.PhysicalTotal * $ps2
+            $physAvail = [int64]$pi.PhysicalAvailable * $ps2
+            $comTotal  = [int64]$pi.CommitTotal * $ps2
+            $comLimit  = [int64]$pi.CommitLimit * $ps2
+            $kern      = [int64]$pi.KernelTotal * $ps2
+            $cache     = [int64]$pi.SystemCache * $ps2
+
+            $physUsed = $physTotal - $physAvail
+            $rp = if ($physTotal -gt 0) { $physUsed / $physTotal } else { 0 }
+            $mPhys.Pct.Text = ('{0:0.0}%' -f ($rp * 100))
+            $mPhys.Detail.Text = ('可用 {0} / 共 {1}' -f (Format-GB $physAvail), (Format-GB $physTotal))
+            $mPhys.Fill.Width = [Math]::Max(0, [Math]::Min(460, [int](460 * $rp)))
+
+            $rc = if ($comLimit -gt 0) { $comTotal / $comLimit } else { 0 }
+            $mCommit.Pct.Text = ('{0:0.0}%' -f ($rc * 100))
+            $mCommit.Detail.Text = ('已提交 {0} / 上限 {1}' -f (Format-GB $comTotal), (Format-GB $comLimit))
+            $mCommit.Fill.Width = [Math]::Max(0, [Math]::Min(460, [int](460 * $rc)))
+
+            # 内核没有"上限"这回事，主值给内核+缓存的合计，条按合计占物理内存的比例画
+            # （只显示内核单独一个数会和下面的两个分项对不上，看着像算错）
+            $kc = $kern + $cache
+            $rk = if ($physTotal -gt 0) { $kc / $physTotal } else { 0 }
+            $mKern.Pct.Text = (Format-GB $kc)
+            $mKern.Detail.Text = ('内核 {0}  ·  系统缓存 {1}' -f (Format-GB $kern), (Format-GB $cache))
+            $mKern.Fill.Width = [Math]::Max(0, [Math]::Min(460, [int](460 * $rk)))
+            }
+        } catch {
+            Write-Trace ('sys refresh mem failed: ' + $_.Exception.Message)
+        }
+
+        try {
+            [TP2.Net]::Sample()
+            $inKb = [double][TP2.Net]::KBIn
+            $outKb = [double][TP2.Net]::KBOut
+            $netNow.Text = ('↓ {0}/s    ↑ {1}/s' -f (Format-Speed $inKb), (Format-Speed $outKb))
+            $netTotal.Text = ('本次运行累计  ↓ {0}  ·  ↑ {1}' -f (Format-Vol ([double][TP2.Net]::TotalIn)), (Format-Vol ([double][TP2.Net]::TotalOut)))
+        } catch { }
+    }.GetNewClosure()
+
+    & $refresh
+    $sw.Add_ContentRendered({ & $refresh })
+
+    $script:sysTimer = New-Object System.Windows.Threading.DispatcherTimer
+    $script:sysTimer.Interval = [TimeSpan]::FromMilliseconds(1000)
+    $script:sysTimer.Add_Tick({ & $refresh })
+    $script:sysTimer.Start()
+    $sw.Add_Closed({ try { $script:sysTimer.Stop() } catch { } })
+
+    # ---- 三档清理 ----
+    # 事件处理器都套 GetNewClosure：这些脚本块要等用户点下去才跑，
+    # 那时 Show-SysStatus 早就返回了，不闭包的话 $msg / $isAdmin 全是空。
+    $btnWork.Add_MouseLeftButtonUp(({
+        $msg.Text = '正在回收…'
+        $msg.Foreground = New-Brush $theme.muted
+        if (Invoke-Boost) {
+            $waiter = New-Object System.Windows.Threading.DispatcherTimer
+            $waiter.Interval = [TimeSpan]::FromMilliseconds(400)
+            $waiter.Add_Tick(({
+                if (-not [TP2.Boost]::Running) {
+                    $waiter.Stop()
+                    if ($script:boostBusy) {
+                        $script:boostBusy = $false
+                        $script:boostLast = Get-Date
+                        $freed = [int][TP2.Boost]::LastFreed
+                        $script:boostNote = ('↓{0}MB' -f $freed)
+                        $script:boostNoteAt = Get-Date
+                        $msg.Text = ('回收 {0} MB，各进程下次用到会自己读回来' -f $freed)
+                        $msg.Foreground = New-Brush $theme.accent
+                    }
+                }
+            }).GetNewClosure())
+            $waiter.Start()
+        } else {
+            $msg.Text = '没跑起来，看 panel.log'
+        }
+    }).GetNewClosure())
+
+    $btnStandby.Add_MouseLeftButtonUp(({
+        if (-not $isAdmin) {
+            $msg.Text = '需要以管理员身份运行面板才能清待机列表'
+            $msg.Foreground = New-Brush $theme.danger
+            return
+        }
+        $msg.Text = '正在清待机列表…'
+        $msg.Foreground = New-Brush $theme.muted
+        $ok = $false
+        try { $ok = [TP2.Deep]::PurgeStandby() } catch { }
+        if ($ok) {
+            $msg.Text = '待机列表已清空，物理内存里的缓存页被直接丢弃'
+            $msg.Foreground = New-Brush $theme.accent
+        } else {
+            $msg.Text = '系统拒绝了这个请求（特权没拿到），可能被组策略限制'
+            $msg.Foreground = New-Brush $theme.danger
+        }
+        & $refresh
+    }).GetNewClosure())
+
+    $btnCache.Add_MouseLeftButtonUp(({
+        if (-not $isAdmin) {
+            $msg.Text = '需要以管理员身份运行面板才能清文件缓存'
+            $msg.Foreground = New-Brush $theme.danger
+            return
+        }
+        $msg.Text = '正在清文件缓存…'
+        $msg.Foreground = New-Brush $theme.muted
+        $ok = $false
+        try { $ok = [TP2.Deep]::FlushFileCache() } catch { }
+        if ($ok) {
+            $msg.Text = '文件缓存已压缩并交还系统；接下来几秒读盘会慢一点，属正常'
+            $msg.Foreground = New-Brush $theme.accent
+        } else {
+            $msg.Text = '系统拒绝了这个请求（SeIncreaseQuotaPrivilege 没拿到）'
+            $msg.Foreground = New-Brush $theme.danger
+        }
+        & $refresh
+    }).GetNewClosure())
+
+    # 拖动、Esc 关闭，跟功能窗一套规矩
+    $card.Add_MouseLeftButtonDown({
+        param($s, $e)
+        $node = $e.OriginalSource
+        while ($node -and $node -ne $card) {
+            if ("$($node.Tag)" -eq 'noDrag') { return }
+            $node = [System.Windows.Media.VisualTreeHelper]::GetParent($node)
+        }
+        try { $sw.DragMove() } catch { }
+    })
+    $sw.Add_PreviewKeyDown({ param($s, $e) if ($e.Key -eq 'Escape') { $sw.Close(); $e.Handled = $true } })
+
+    $sw.Add_ContentRendered({
+        try { $sw.Activate() | Out-Null; $sw.Focus() | Out-Null } catch { }
+        Write-Trace ('syswin shown {0}x{1}' -f $sw.ActualWidth, $sw.ActualHeight)
+        if ($env:TP_SHOT) {
+            try {
+                $sw.UpdateLayout()
+                $pw = [int][math]::Round($sw.ActualWidth * 2)
+                $ph = [int][math]::Round($sw.ActualHeight * 2)
+                $rtb = [System.Windows.Media.Imaging.RenderTargetBitmap]::new($pw, $ph, 192, 192, [System.Windows.Media.PixelFormats]::Pbgra32)
+                $rtb.Render($sw)
+                $enc = [System.Windows.Media.Imaging.PngBitmapEncoder]::new()
+                $enc.Frames.Add([System.Windows.Media.Imaging.BitmapFrame]::Create($rtb))
+                $fs = [System.IO.File]::Open($env:TP_SHOT, [System.IO.FileMode]::Create)
+                $enc.Save($fs)
+                $fs.Close()
+                Write-Trace ('sysshot -> {0}' -f $env:TP_SHOT)
+            } catch { Write-Trace ('sysshot failed: ' + $_.Exception.Message) }
+            $sw.Close()
+        }
+    })
+
+    [void]$sw.ShowDialog()
+}
 
 # ---------------------------------------------------------------- 系统切换
 # 不是多系统启动，也不是在别的分区再装一套。是同一条 Windows 换外壳：
@@ -3222,6 +3833,17 @@ $script:cpuUser   = [uint64]0
 $script:cpuReady  = $false
 $brushStatOk   = New-Brush $theme.muted
 $brushStatHot  = New-Brush $theme.danger
+$brushNet      = New-Brush $theme.faint
+
+# 网速只占 3-5 个字符：K 档给到整数就够，否则每秒跳动会把胶囊宽度带得一抖一抖
+function Format-Speed([double]$kb) {
+    if ([double]::IsNaN($kb) -or $kb -lt 0) { return '--' }
+    if ($kb -lt 1) { return '0' }
+    if ($kb -lt 10) { return ('{0:0.0}K' -f $kb) }
+    if ($kb -lt 999.5) { return ('{0:0}K' -f $kb) }
+    if ($kb -lt 10240) { return ('{0:0.0}M' -f ($kb / 1024)) }
+    return ('{0:0}M' -f ($kb / 1024))
+}
 
 function Get-CpuPercent {
     if (-not $script:nativeOk) { return -1 }
@@ -3278,7 +3900,10 @@ function Invoke-Boost {
 }
 
 function Update-Stat {
-    if (-not $script:featMonitor -and -not $script:featBoost) { return }
+    # 显示是两段可选的东西：CPU/内存一段、网速一段。加速又独立于显示之外，
+    # 所以三者任一开着都得进这个函数，不能只在 monitor 开着时才跑。
+    $showStat = $script:featMonitor -or $script:featNet
+    if (-not $showStat -and -not $script:featBoost) { return }
 
     # 后台加速跑完了就收尾：记下这次释放了多少，胶囊顶上显示 6 秒
     if ($script:boostBusy -and $script:nativeOk -and -not [TP2.Boost]::Running) {
@@ -3295,6 +3920,7 @@ function Update-Stat {
 
     $c = Get-CpuPercent
     $m = Get-MemPercent
+    if ($script:featNet -and $script:nativeOk) { try { [TP2.Net]::Sample() } catch { } }
 
     # 自动加速：内存过阈值、冷却也过了，就自己动一次手。
     # 这一步放在「系统占用」的显示判断之前——关掉数字显示只影响胶囊外观，
@@ -3305,32 +3931,65 @@ function Update-Stat {
         }
     }
 
-    if (-not $script:featMonitor) {
+    if (-not $showStat) {
         $islandStat.Visibility = 'Collapsed'
         return
     }
 
     $islandStat.Visibility = 'Visible'
-    $statCpu.Text = if ($c -ge 0) { "CPU $c%" } else { 'CPU --' }
-    $statCpu.Foreground = if ($c -ge 80) { $brushStatHot } else { $brushStatOk }
-    # 刚加速完的几秒里，把释放量顶在内存位置，让人知道它自动动过手
-    if ($script:boostNote -and ((Get-Date) - $script:boostNoteAt).TotalSeconds -lt 6) {
-        $statMem.Text = $script:boostNote
-        $statMem.Foreground = $brushStatOk
-    } else {
-        $statMem.Text = if ($m -ge 0) { "内存 $m%" } else { '内存 --' }
-        # 过 80% 转红：不用点开任何东西就知道该关几个程序了
-        $statMem.Foreground = if ($m -ge 80) { $brushStatHot } else { $brushStatOk }
+
+    # ---- 左半：CPU / 内存 ----
+    $mv = if ($script:featMonitor) { 'Visible' } else { 'Collapsed' }
+    $statCpuDot.Visibility = $mv
+    $statCpu.Visibility = $mv
+    $statCpuSep.Visibility = $mv
+    $statMemDot.Visibility = $mv
+    $statMem.Visibility = $mv
+    if ($script:featMonitor) {
+        $statCpu.Text = if ($c -ge 0) { "CPU $c%" } else { 'CPU --' }
+        $statCpu.Foreground = if ($c -ge 80) { $brushStatHot } else { $brushStatOk }
+        # 刚加速完的几秒里，把释放量顶在内存位置，让人知道它自动动过手
+        if ($script:boostNote -and ((Get-Date) - $script:boostNoteAt).TotalSeconds -lt 6) {
+            $statMem.Text = $script:boostNote
+            $statMem.Foreground = $brushStatOk
+        } else {
+            $statMem.Text = if ($m -ge 0) { "内存 $m%" } else { '内存 --' }
+            # 过 80% 转红：不用点开任何东西就知道该关几个程序了
+            $statMem.Foreground = if ($m -ge 80) { $brushStatHot } else { $brushStatOk }
+        }
+    }
+
+    # ---- 右半：网速 ----
+    # 分隔点只在那一段真显示时才出现，否则会留下一个孤零零的「·」
+    $dot = if ($script:featMonitor -and $script:featNet) { 'Visible' } else { 'Collapsed' }
+    $statNetDot.Visibility = $dot
+    $nv = if ($script:featNet) { 'Visible' } else { 'Collapsed' }
+    $statNetDown.Visibility = $nv
+    $statNetUp.Visibility = $nv
+    if ($script:featNet) {
+        try {
+            $kbIn  = [double][TP2.Net]::KBIn
+            $kbOut = [double][TP2.Net]::KBOut
+            $statNetDown.Text = '↓' + (Format-Speed $kbIn)
+            $statNetUp.Text   = '↑' + (Format-Speed $kbOut)
+            # 跑满带宽的下载值得一眼看见，用亮色；平时 muted，不抢 CPU/内存的注意力
+            $statNetDown.Foreground = if ($kbIn -ge 1024) { $brushStatOk } else { $brushNet }
+            $statNetUp.Foreground   = $brushNet
+        } catch { }
     }
 }
 
 # 先空采一次建立基线，第一次 tick 就能给出真实数字
 [void](Get-CpuPercent)
+if ($script:featNet -and $script:nativeOk) { try { [TP2.Net]::Sample() } catch { } }
 Update-Stat
 $script:statTimer = New-Object System.Windows.Threading.DispatcherTimer
-$script:statTimer.Interval = [TimeSpan]::FromMilliseconds([Math]::Max(1000, $script:monInterval))
+# 网速要 1 秒一拍才跟得上，CPU/内存 3 秒一拍就够；两者同时开时按快的来
+$tickMs = [Math]::Max(1000, $script:monInterval)
+if ($script:featNet) { $tickMs = 1000 }
+$script:statTimer.Interval = [TimeSpan]::FromMilliseconds($tickMs)
 $script:statTimer.Add_Tick({ Update-Stat })
-if ($script:featMonitor -or $script:featBoost) { $script:statTimer.Start() }
+if ($script:featMonitor -or $script:featBoost -or $script:featNet) { $script:statTimer.Start() }
 
 # ---------------------------------------------------------------- Win 键伴生
 # 目标是"融合进按 Win 后弹出的那个界面"。勘察结果：Win10 开始菜单是 XAML 岛，
@@ -3503,6 +4162,12 @@ $win.Add_ContentRendered({
     if ($env:TP_SHOWFEAT) {
         $win.Dispatcher.BeginInvoke([Action]{
             try { Show-FeatureWindow } catch { Write-Trace ('featwin error: ' + $_.Exception.Message) }
+        }, [System.Windows.Threading.DispatcherPriority]::Background) | Out-Null
+    }
+    # 调试用：设 TP_SHOWSYS=1 启动时直接弹出系统状态窗，配合 TP_SHOT 出图核对
+    if ($env:TP_SHOWSYS) {
+        $win.Dispatcher.BeginInvoke([Action]{
+            try { Show-SysStatus } catch { Write-Trace ('syswin error: ' + $_.Exception.Message) }
         }, [System.Windows.Threading.DispatcherPriority]::Background) | Out-Null
     }
     # 调试用：设 TP_SHELL=win11 启动时直接切一套外壳，可核验整条链路而不依赖点鼠标

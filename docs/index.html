@@ -198,6 +198,7 @@
     <nav class="links">
       <a href="#winmode">Win 键</a>
       <a href="#sysswitch">系统切换</a>
+      <a href="#monitor">监看</a>
       <a href="#feature">能力</a>
       <a href="#auto">自动识别</a>
       <a href="#start">上手</a>
@@ -211,14 +212,14 @@
 <main class="wrap">
 
   <section class="hero" style="padding-top:78px">
-    <span class="eyebrow"><b>v1.8.0</b> · 系统切换 · Win 键伴生 · 单文件 exe · PowerShell 5.1 + WPF · 不装任何东西</span>
+    <span class="eyebrow"><b>v1.9.0</b> · 实时网速 · 系统状态 · 系统切换 · Win 键伴生 · 单文件 exe · 不装任何东西</span>
     <h1>桌面上那堆工具，<br><span>收进顶部一条胶囊。</span></h1>
     <p class="lede">
       收起时只是屏幕顶部一枚 460×48 的小条，鼠标一离开就沉到边缘只留一条边，点一下或按 <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Space</kbd>
       就长开成一屏分类图标；敲几个字或按方向键就开工具。分组、改名、排序、配色、磁贴大小，全在面板里改。
     </p>
     <div class="cta">
-      <a class="btn primary" href="https://github.com/MedianiGray/tools-panel/releases/latest">下载 exe（单文件 · 175 KB）</a>
+      <a class="btn primary" href="https://github.com/MedianiGray/tools-panel/releases/latest">下载 exe（单文件 · 211 KB）</a>
       <a class="btn line" href="https://github.com/MedianiGray/tools-panel/archive/refs/heads/main.zip">下载 ZIP 源码</a>
       <a class="btn line" href="https://github.com/MedianiGray/tools-panel" target="_blank" rel="noopener">看源码</a>
     </div>
@@ -246,18 +247,20 @@
     </figure>
 
     <figure class="shot" style="margin-top:26px">
-      <img src="img/features.png" alt="功能开关窗：屏幕边缘隐藏、收起态显示时间、系统占用、电脑加速、全局热键、Win 键伴生、系统切换、开机自启八个独立开关" loading="lazy">
-      <figcaption>右键胶囊 →「功能开关…」：八项各管一件事，关掉哪项就少哪一项</figcaption>
+      <img src="img/features.png" alt="功能开关窗：屏幕边缘隐藏、收起态显示时间、系统占用、实时网速、电脑加速、全局热键、Win 键伴生、系统切换、开机自启九个独立开关" loading="lazy">
+      <figcaption>右键胶囊 →「功能开关…」：九项各管一件事，关掉哪项就少哪一项</figcaption>
     </figure>
 
     <ul class="bullets" style="margin-top:22px">
       <li><b>屏幕边缘隐藏</b>：鼠标离开 0.9 秒就整条沉下去，屏幕上只剩一条 6px 的细边；鼠标碰到屏幕顶边立刻滑回来。不让一条常驻横条一直占着注意力。</li>
-      <li><b>功能可拆可合</b>：边缘隐藏、收起态时钟、系统占用、全局热键、Win 键伴生、系统切换、开机自启各有一个开关，右键胶囊进「功能开关…」勾选。七个全关，它就退化成一只普通磁贴启动器。</li>
+      <li><b>功能可拆可合</b>：边缘隐藏、收起态时钟、系统占用、实时网速、电脑加速、全局热键、Win 键伴生、系统切换、开机自启各有一个开关，右键胶囊进「功能开关…」勾选。九个全关，它就退化成一只普通磁贴启动器。</li>
       <li><b>全局热键</b>：<kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Space</kbd> 任何窗口下都能唤起；能抢到的话再额外绑一个 <kbd>Win</kbd>+<kbd>`</kbd>，两个同时有效。</li>
       <li><b>失焦自动收起</b>：点了别的窗口就缩回胶囊；编辑中、右键菜单开着、刚点完工具这几种情况不会误收。</li>
       <li><b>退出在胶囊上</b>：面板右上角的 <kbd>×</kbd> 是「收回」，要真的结束进程，右键胶囊选「退出工具面板」。</li>
       <li><b>Win 键伴生</b>：按一下 <kbd>Win</kbd>，面板贴着开始菜单右边一起出来，左边开始菜单照常在，右边就是你的工具；开始菜单一收，面板也跟着收。这是并排，不是替换——开始菜单是 XAML 岛，没有能被程序读到的窗口句柄，往里塞东西这条路在系统层面就封死了。</li>
-      <li><b>系统占用就在眼前</b>：胶囊上直接写 CPU 和内存百分比，过 80% 转红，3 秒采一次。不需要再挂一个监控小工具。</li>
+      <li><b>系统占用就在眼前</b>：胶囊上直接写 CPU 和内存百分比，过 80% 转红。不需要再挂一个监控小工具。</li>
+      <li><b>实时网速也在同一行</b>：再开一项，胶囊上多一段 <code>↓ 1.2M/s  ↑ 56K/s</code>，读的是网卡累计字节相减，1 秒一拍。数字只占 3–5 个字符，不会每秒把胶囊撑得一抖一抖。</li>
+      <li><b>要细看就进「系统状态…」</b>：物理内存、提交量 / 页面文件、内核与系统缓存、网络四块，1 秒刷新；三档内存清理按权限分级，非管理员时后两档置灰并给出提权重开的入口。</li>
     </ul>
   </section>
 
@@ -294,6 +297,24 @@
       <li><b>快照只存一次</b>：来回切十次，还原点始终是最初那一次，不会切到 Win7 时把 Win7 当成「原生」再存一遍。</li>
       <li><b>只碰用户级设置</b>：四处 <code>HKCU</code> 项——DWM 配色、明暗、任务栏图标尺度、桌面壁纸。不碰 <code>HKLM</code>、不碰引导、不碰分区。改完重启一次 explorer 让任务栏重读，面板自己是独立进程，不会被带着关掉。</li>
       <li><b>换不了的说清楚</b>：圆角窗口和 Mica 材质要 DWM 逐像素合成，Win10 内核给不了；这两项走 <a href="https://github.com/Lemxy/WinRust">winRust</a> 的复古皮肤补形态。没装就跳过并在窗口里标出来，不假装切了。</li>
+    </ul>
+  </section>
+
+  <section id="monitor">
+    <div class="kicker">Beyond two utilities</div>
+    <h2>TrafficMonitor 和 Mem Reduct 的那点本事，收进同一条胶囊</h2>
+    <p class="sub">常见的做法是两个小工具各挂一个悬浮窗：一个报网速，一个报三段内存。这里把它们都做进胶囊和一张状态窗，只占一个进程、不多一个开机项——同时有几件事不照抄，因为照抄会给出错的数。</p>
+
+    <figure class="shot" style="margin-top:22px">
+      <img src="img/sysstatus.png" alt="系统状态窗：物理内存 76.4%、提交量 50.1%、内核与系统缓存 2.33 GB、网络 ↓113K/s ↑14K/s，下方三档清理按钮" loading="lazy">
+      <figcaption>四块数值全部来自系统自己的计数，1 秒刷新；后两档清理要管理员，非管理员时直接置灰并给提权入口</figcaption>
+    </figure>
+
+    <ul class="bullets" style="margin-top:22px">
+      <li><b>网速不进性能计数器</b>：<code>Get-Counter</code> 一次要拉起计数器会话、几百毫秒；改读网卡累计字节相减，一次 1～3ms。掉线重连让累计值归零时，差值为负按 0 处理，不会蹦出负速度。</li>
+      <li><b>不做「System working set 占用 / 上限」</b>：那个上限是内核工作集限额，<code>GetPerformanceInfo</code> 取不到。这里改成显示内核与系统缓存的真实绝对值——宁可口径不同，也不给一个看着专业、其实对不上的百分比。</li>
+      <li><b>清理分三档，不是一颗「Clean memory」按钮</b>：回收工作集（普通账户即可）、清待机列表、清文件缓存（后两档要管理员）。清文件缓存有「接下来几秒读盘变慢」的副作用，所以单独一个按钮，绝不混进一键清理。</li>
+      <li><b>提权不假成功</b>：<code>AdjustTokenPrivileges</code> 在权限名对、但当前令牌没分到时仍返回成功，必须再看 <code>GetLastWin32Error()</code> 是否为 0。否则就是「点了、说成功、其实什么也没清」。</li>
     </ul>
   </section>
 
@@ -437,7 +458,7 @@
 
     <details open>
       <summary>为什么是 PowerShell + WPF，而不是别的语言？</summary>
-      <p>面板本身就是几万个 WPF 对象，用 C# 重写收益不大，反而要多一套构建链。所以保留 PowerShell 写界面，另配一个 182 KB 的 C# 外壳把脚本内嵌成单文件 exe：双击即用、带图标、配置就在旁边。要改代码仍可直接跑 <code>panel.ps1</code>，两种形态同一份脚本。</p>
+      <p>面板本身就是几万个 WPF 对象，用 C# 重写收益不大，反而要多一套构建链。所以保留 PowerShell 写界面，另配一个 211 KB 的 C# 外壳把脚本内嵌成单文件 exe：双击即用、带图标、配置就在旁边。要改代码仍可直接跑 <code>panel.ps1</code>，两种形态同一份脚本。</p>
     </details>
     <details>
       <summary>保存之后为什么窗口闪一下？</summary>
@@ -464,7 +485,7 @@
   <footer>
     <div class="row">
       <div>
-        <div style="color:var(--text);font-weight:600;margin-bottom:4px">工具面板 v1.8.0</div>
+        <div style="color:var(--text);font-weight:600;margin-bottom:4px">工具面板 v1.9.0</div>
         MIT © 2026 MedianiGray · 用 PowerShell 和 WPF 写的，没别的
       </div>
       <div style="display:flex;gap:18px">

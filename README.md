@@ -11,9 +11,9 @@
 
 ![screenshot](screenshots/panel.png)
 
-顶部的胶囊（收起态）与展开态：
+顶部的胶囊（收起态，开着实时网速时就是这样，`↓35K ↑19K` 是本机 1 秒内的真实读数）：
 
-![island](screenshots/island.png)
+![island](screenshots/island-1.9.0.png)
 
 双击后的第一帧（0.3 秒内出现，面板画好自动淡出）：
 

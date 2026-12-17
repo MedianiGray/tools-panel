@@ -24,7 +24,7 @@ $here = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvoca
 # 设了 TOOLSPANEL_HOME 就以它为准；直接跑脚本时该变量为空，行为与原来一致。
 $configRoot = if ($env:TOOLSPANEL_HOME) { $env:TOOLSPANEL_HOME } else { $here }
 $cfgPath = Join-Path $configRoot 'config.json'
-$script:version = '1.5.0'
+$script:version = '1.6.0'
 # 保存后自动重启时置 true，避免关窗回调把「正在退出」误当成用户拖过窗口
 $script:restarting = $false
 
@@ -54,7 +54,13 @@ function New-DefaultConfig {
             clock     = $true    # 收起态在胶囊上显示时间
             hotkey    = $true    # 全局热键
             autostart = $false   # 开机自启（写 HKCU\...\Run）
+            winkey    = $true    # Win 键伴生：按一下 Win，面板贴到开始菜单右边一起出现
+            monitor   = $true    # 胶囊上显示 CPU / 内存占用
         }
+        # Win 键伴生：开始菜单宽度、和面板之间留的缝、开始菜单之外再给面板留多少边
+        winmode     = [ordered]@{ menuWidth = 640; gap = 16; margin = 24 }
+        # 系统监视的采样间隔（毫秒）。太快没意义，太慢跳动明显。
+        monitor     = [ordered]@{ interval = 3000 }
         # 自动隐藏的细项：探出后停留多久开始下沉、沉下去露多宽、顶部多高算"碰到边"
         peek        = [ordered]@{ delay = 900; reveal = 6; hotzone = 10 }
         tile        = [ordered]@{ width = 96; height = 104; icon = 34; radius = 11 }
@@ -148,6 +154,18 @@ $script:featAutohide  = Get-Feat 'autohide'  $true
 $script:featClock     = Get-Feat 'clock'     $true
 $script:featHotkey    = Get-Feat 'hotkey'    $true
 $script:featAutostart = Get-Feat 'autostart' $false
+$script:featWinkey    = Get-Feat 'winkey'    $true
+$script:featMonitor   = Get-Feat 'monitor'   $true
+
+$winmCfg = $cfg.winmode
+if ($null -eq $winmCfg) { $winmCfg = [pscustomobject]@{ menuWidth = 640; gap = 16; margin = 24 } }
+$script:menuWidth  = [int]$winmCfg.menuWidth
+$script:menuGap    = [int]$winmCfg.gap
+$script:menuMargin = [int]$winmCfg.margin
+
+$monCfg = $cfg.monitor
+if ($null -eq $monCfg) { $monCfg = [pscustomobject]@{ interval = 3000 } }
+$script:monInterval = [int]$monCfg.interval
 
 $peekCfg = $cfg.peek
 if ($null -eq $peekCfg) { $peekCfg = [pscustomobject]@{ delay = 900; reveal = 6; hotzone = 10 } }
@@ -162,6 +180,96 @@ function New-Brush([string]$hex) {
 }
 
 $wshell = New-Object -ComObject WScript.Shell
+
+# ---------------------------------------------------------------- 系统接口
+# Win 键监视、前台窗口判定、CPU / 内存采样都走这一个类型。
+# 每次 Add-Type 都要现场编译一遍（150~250ms），拆成几个类型就是几次启动开销，所以合并成一个。
+#
+# Watch 为什么必须是独立线程：轮询放在 DispatcherTimer 里，界面一忙（启动时铺图标）
+# 就会被挤到队列后面，一次 100ms 的 Win 单击直接漏掉。放到后台线程只读计数，
+# UI 侧慢一点读也没关系——计数是累加的，晚到不会丢。
+$script:nativeOk = $false
+try {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Threading;
+
+namespace TP2 {
+    public static class Sys {
+        [StructLayout(LayoutKind.Sequential)]
+        public class MEMSTAT {
+            public uint  dwLength;
+            public uint  dwMemoryLoad;
+            public ulong ullTotalPhys;
+            public ulong ullAvailPhys;
+            public ulong ullTotalPageFile;
+            public ulong ullAvailPageFile;
+            public ulong ullTotalVirtual;
+            public ulong ullAvailVirtual;
+            public ulong ullAvailExtendedVirtual;
+            public MEMSTAT() { dwLength = (uint)Marshal.SizeOf(typeof(MEMSTAT)); }
+        }
+        [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int vk);
+        [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(string cls, string title);
+        [DllImport("kernel32.dll")] public static extern bool GetSystemTimes(out ulong idle, out ulong kernel, out ulong user);
+        [DllImport("kernel32.dll")] public static extern bool GlobalMemoryStatusEx([In, Out] MEMSTAT buf);
+    }
+
+    public static class Watch {
+        // 累计的"Win 被单击且开始菜单确实开了"的次数。UI 侧比对这个数变大就展开。
+        public static int TapCount = 0;
+        public static IntPtr Tray = IntPtr.Zero;
+        static Thread th;
+        static volatile bool run;
+
+        public static void Start(IntPtr tray) {
+            Tray = tray;
+            if (run) return;
+            run = true;
+            th = new Thread(Loop);
+            th.IsBackground = true;
+            th.Priority = ThreadPriority.AboveNormal;
+            th.Start();
+        }
+        public static void Stop() { run = false; }
+
+        static void Loop() {
+            bool was = false;
+            int downAt = 0;
+            int tapAt = 0;
+            while (run) {
+                short st = Sys.GetAsyncKeyState(0x5B);
+                bool d = (st & 0x8000) != 0;
+                if (d && !was) {
+                    was = true; downAt = Environment.TickCount;
+                } else if (!d && was) {
+                    was = false;
+                    int held = Environment.TickCount - downAt;
+                    // 按住不放是 Win+某键 的组合动作，只有短促单击才算叫出开始菜单
+                    if (held > 0 && held <= 400) tapAt = Environment.TickCount;
+                }
+                // 等 150ms 再看前台：这一下之后开始菜单才会把前台拿到任务栏
+                if (tapAt != 0 && Environment.TickCount - tapAt >= 150) {
+                    tapAt = 0;
+                    try {
+                        IntPtr fg = Sys.GetForegroundWindow();
+                        if (Tray != IntPtr.Zero && fg == Tray) {
+                            Interlocked.Increment(ref TapCount);
+                        }
+                    } catch { }
+                }
+                Thread.Sleep(40);
+            }
+        }
+    }
+}
+'@
+    $script:nativeOk = $true
+} catch {
+    Write-Trace ('native add-type failed: ' + $_.Exception.Message)
+}
 
 # 光标位置用 WinForms 的 Cursor.Position 取，比自己 P/Invoke GetCursorPos 少一层 out 参数处理
 try { Add-Type -AssemblyName System.Windows.Forms } catch { }
@@ -428,6 +536,7 @@ $xamlTemplate = @'
           <ColumnDefinition Width="*"/>
           <ColumnDefinition Width="Auto"/>
           <ColumnDefinition Width="Auto"/>
+          <ColumnDefinition Width="Auto"/>
         </Grid.ColumnDefinitions>
         <Grid Grid.Column="0" Width="18" Height="18" VerticalAlignment="Center">
           <Grid.RowDefinitions>
@@ -447,10 +556,24 @@ $xamlTemplate = @'
                    FontWeight="SemiBold" Foreground="@@FG@@" Margin="9,0,0,0" VerticalAlignment="Center"/>
         <TextBlock x:Name="IslandCount" Grid.Column="2" FontFamily="Microsoft YaHei UI" FontSize="11"
                    Foreground="@@MUTED@@" Margin="8,1,0,0" VerticalAlignment="Center"/>
-        <TextBlock x:Name="IslandClock" Grid.Column="4" FontFamily="Consolas" FontSize="12"
+        <TextBlock x:Name="IslandClock" Grid.Column="5" FontFamily="Consolas" FontSize="12"
                    Foreground="@@MUTED@@" Margin="0,1,12,0" VerticalAlignment="Center"
                    Visibility="Collapsed"/>
-        <TextBlock x:Name="IslandHint" Grid.Column="5" Text="展开 ⌄" FontFamily="Microsoft YaHei UI" FontSize="11"
+        <!-- 系统监视：CPU / 内存两个数字，关掉整块 Collapsed，不留空位 -->
+        <StackPanel x:Name="IslandStat" Grid.Column="4" Orientation="Horizontal" VerticalAlignment="Center"
+                    Margin="0,1,14,0" Visibility="Collapsed">
+          <Border x:Name="StatCpuDot" Width="4" Height="4" CornerRadius="2" Background="@@G4@@"
+                  VerticalAlignment="Center" Margin="0,1,5,0"/>
+          <TextBlock x:Name="StatCpu" FontFamily="Consolas" FontSize="10.5" Foreground="@@FAINT@@"
+                     VerticalAlignment="Center" Text="--"/>
+          <TextBlock Text="·" FontFamily="Consolas" FontSize="10.5" Foreground="@@FAINT@@"
+                     Margin="5,0" VerticalAlignment="Center"/>
+          <Border x:Name="StatMemDot" Width="4" Height="4" CornerRadius="2" Background="@@G2@@"
+                  VerticalAlignment="Center" Margin="0,1,5,0"/>
+          <TextBlock x:Name="StatMem" FontFamily="Consolas" FontSize="10.5" Foreground="@@FAINT@@"
+                     VerticalAlignment="Center" Text="--"/>
+        </StackPanel>
+        <TextBlock x:Name="IslandHint" Grid.Column="6" Text="展开 ⌄" FontFamily="Microsoft YaHei UI" FontSize="11"
                    Foreground="@@FAINT@@" VerticalAlignment="Center"/>
       </Grid>
     </Border>
@@ -581,8 +704,8 @@ $xamlTemplate = @'
 $wa = [System.Windows.SystemParameters]::WorkArea
 $panelW = [Math]::Min([double]$winCfg.width,  $wa.Width  * [double]$winCfg.maxScreenRatio)
 $panelH = [Math]::Min([double]$winCfg.height, $wa.Height * [double]$winCfg.maxScreenRatio)
-# 360 是给「标题 + 计数 + 时钟 + 热键提示」四段并排留的宽度
-$islandW = 360.0
+# 460 是给「标题 + 计数 + CPU/内存 + 时钟 + 热键提示」并排留的宽度
+$islandW = 460.0
 $islandH = 48.0
 $islandR = 24.0
 # 两态都贴屏幕顶部居中；展开时只向下长、向两侧撑开，顶部不动
@@ -635,6 +758,11 @@ $panelBox  = $win.FindName('PanelBox')
 $islandCount = $win.FindName('IslandCount')
 $islandHint  = $win.FindName('IslandHint')
 $islandClock = $win.FindName('IslandClock')
+$islandStat  = $win.FindName('IslandStat')
+$statCpu     = $win.FindName('StatCpu')
+$statMem     = $win.FindName('StatMem')
+$statCpuDot  = $win.FindName('StatCpuDot')
+$statMemDot  = $win.FindName('StatMemDot')
 $body   = $win.FindName('Body')
 $search = $win.FindName('Search')
 $hint   = $win.FindName('Hint')
@@ -1896,6 +2024,13 @@ $win.Topmost = $true
 
 $script:expanded  = $false
 $script:animating = $false
+# Win 键伴生：为真时面板不贴顶部居中，而是靠到开始菜单右边，和开始菜单一起出现
+$script:winMode   = $false
+# 这一次展开要落到哪儿。写进 script 作用域，动画收尾的 scriptblock 才读得到。
+$script:expandW = $panelW
+$script:expandH = $panelH
+$script:expandL = $panelLeft
+$script:expandT = $panelTop
 
 function New-Ease {
     $e = New-Object System.Windows.Media.Animation.CubicEase
@@ -2032,13 +2167,29 @@ $script:animTimer.Add_Tick({
 function Expand-Panel {
     if ($script:expanded -or $script:animating) { return }
     Unpeek-Now
+    # 落到哪儿：平时贴屏幕顶部居中；Win 键伴生时贴到开始菜单右侧，和它凑成左右两栏
+    if ($script:winMode) {
+        $avail = $wa.Width - $script:menuWidth - $script:menuGap - $script:menuMargin
+        $script:expandW = [Math]::Round([Math]::Max(520, [Math]::Min($panelW, $avail)))
+        $script:expandH = [Math]::Round([Math]::Min($panelH, $wa.Height - 96))
+        $script:expandL = [Math]::Round($wa.Left + $script:menuWidth + $script:menuGap)
+        $script:expandT = [Math]::Round($wa.Top + 40)
+    } else {
+        $script:expandW = $panelW
+        $script:expandH = $panelH
+        $script:expandL = $panelLeft
+        $script:expandT = $panelTop
+    }
     $script:animating = $true
     $script:expanded  = $true
     $island.Visibility   = 'Collapsed'
     $panelBox.Visibility = 'Visible'
     $panelBox.Opacity    = 0
-    Set-WindowAnim $panelW $panelH $panelLeft $panelTop 190
-    Write-Trace ("expand target {0}x{1} at {2},{3}" -f $panelW, $panelH, $panelLeft, $panelTop)
+    # 面板本身的宽高跟着这一次的目标走，否则窗口变窄时右边一截会被裁掉
+    $panelBox.Width  = $script:expandW
+    $panelBox.Height = $script:expandH
+    Set-WindowAnim $script:expandW $script:expandH $script:expandL $script:expandT 190
+    Write-Trace ("expand target {0}x{1} at {2},{3} winmode={4}" -f $script:expandW, $script:expandH, $script:expandL, $script:expandT, $script:winMode)
     $fa = New-Object System.Windows.Media.Animation.DoubleAnimation
     $fa.To = 1.0
     $fa.BeginTime = [TimeSpan]::FromMilliseconds(45)
@@ -2049,11 +2200,12 @@ function Expand-Panel {
     $script:animTimer.Interval = [TimeSpan]::FromMilliseconds(215)
     $script:animNext = {
         $script:animating = $false
-        Set-WindowFinal $script:panelW $script:panelH $script:panelLeft $script:panelTop
+        Set-WindowFinal $script:expandW $script:expandH $script:expandL $script:expandT
         $panelBox.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $null)
         $panelBox.Opacity = 1
         Update-Cols
-        $search.Focus() | Out-Null
+        # 伴生模式不抢焦点：一抢就会把开始菜单顶掉，那就成了"替换"而不是"并排"
+        if (-not $script:winMode) { $search.Focus() | Out-Null }
         Write-WindowPos
         Write-Trace 'expanded'
     }
@@ -2080,6 +2232,10 @@ function Collapse-Panel {
         $panelBox.Opacity = 1
         $panelBox.Visibility = 'Collapsed'
         $island.Visibility   = 'Visible'
+        # 面板尺寸复原，下次普通展开还是原来那块
+        $panelBox.Width  = $panelW
+        $panelBox.Height = $panelH
+        $script:winMode  = $false
         # 刚收起来让胶囊留一会儿：别刚点完工具就沉下去
         $script:peekHidden = $false
         $script:peekLastIn = [Environment]::TickCount
@@ -2128,12 +2284,16 @@ $script:featDraft = [ordered]@{
     clock     = $script:featClock
     hotkey    = $script:featHotkey
     autostart = $script:featAutostart
+    winkey    = $script:featWinkey
+    monitor   = $script:featMonitor
 }
 
 $featMeta = @(
     [pscustomobject]@{ Key = 'autohide';  Label = '屏幕边缘隐藏'; Desc = '鼠标离开后胶囊沉到屏幕外，只留一条边；碰到屏幕顶边滑回来' }
-    [pscustomobject]@{ Key = 'clock';     Label = '收起态显示时间'; Desc = '胶囊右侧带一个 HH:mm，每分钟跟系统时间走' }
+    [pscustomobject]@{ Key = 'clock';     Label = '收起态显示时间'; Desc = '胶囊右侧带一个 HH:mm，每 10 秒跟一次系统时间' }
+    [pscustomobject]@{ Key = 'monitor';   Label = '系统占用';     Desc = '胶囊上显示 CPU 与内存占用，过 80% 转红；3 秒采一次' }
     [pscustomobject]@{ Key = 'hotkey';    Label = '全局热键';     Desc = 'Ctrl + Alt + Space，任意窗口下都能唤起或收起' }
+    [pscustomobject]@{ Key = 'winkey';    Label = 'Win 键伴生';   Desc = '按一下 Win，面板贴到开始菜单右边一起出现；开始菜单收走它也跟着收' }
     [pscustomobject]@{ Key = 'autostart'; Label = '开机自启';     Desc = '登录后自动起来一枚胶囊，写 HKCU 的 Run 项，随时可关' }
 )
 $script:toggleRefs = @{}
@@ -2186,7 +2346,7 @@ function Show-FeatureWindow {
     $fw.AllowsTransparency = $true
     $fw.Background = 'Transparent'
     $fw.Width = 480
-    $fw.Height = 386
+    $fw.Height = 492
     $fw.WindowStartupLocation = 'CenterScreen'
     $fw.Topmost = $true
     $fw.ShowInTaskbar = $false
@@ -2342,7 +2502,7 @@ function Show-FeatureWindow {
         try {
             $raw = [IO.File]::ReadAllText($cfgPath, [Text.Encoding]::UTF8) | ConvertFrom-Json
             $featObj = [ordered]@{}
-            foreach ($k in @('autohide', 'clock', 'hotkey', 'autostart')) {
+            foreach ($k in @('autohide', 'clock', 'monitor', 'hotkey', 'winkey', 'autostart')) {
                 $featObj[$k] = [bool]$script:featDraft[$k]
             }
             $raw | Add-Member -NotePropertyName features -NotePropertyValue ([pscustomobject]$featObj) -Force
@@ -2395,7 +2555,126 @@ $script:clockTimer = New-Object System.Windows.Threading.DispatcherTimer
 $script:clockTimer.Interval = [TimeSpan]::FromSeconds(10)
 $script:clockTimer.Add_Tick({ Update-Clock })
 $script:clockTimer.Start()
-Write-Trace 'island ready'
+
+# ---------------------------------------------------------------- 系统监视
+# 胶囊上的 CPU / 内存两个数。CPU 用 GetSystemTimes 的两次差值算：
+# 比 Get-Counter 快两个数量级（后者每次都要拉起性能计数器会话，几百毫秒起）。
+# 采样只有两次系统调用，3 秒一次的开销可以忽略。
+$script:cpuIdle   = [uint64]0
+$script:cpuKernel = [uint64]0
+$script:cpuUser   = [uint64]0
+$script:cpuReady  = $false
+$brushStatOk   = New-Brush $theme.muted
+$brushStatHot  = New-Brush $theme.danger
+
+function Get-CpuPercent {
+    if (-not $script:nativeOk) { return -1 }
+    try {
+        $i = [uint64]0; $k = [uint64]0; $u = [uint64]0
+        if (-not [TP2.Sys]::GetSystemTimes([ref]$i, [ref]$k, [ref]$u)) { return -1 }
+        if (-not $script:cpuReady) {
+            $script:cpuIdle = $i; $script:cpuKernel = $k; $script:cpuUser = $u
+            $script:cpuReady = $true
+            return -1
+        }
+        # kernel 时间里已经含 idle，所以总时间 = kernel + user
+        $di = [double]($i - $script:cpuIdle)
+        $dt = [double](($k - $script:cpuKernel) + ($u - $script:cpuUser))
+        $script:cpuIdle = $i; $script:cpuKernel = $k; $script:cpuUser = $u
+        if ($dt -le 0) { return -1 }
+        $pct = (1.0 - ($di / $dt)) * 100.0
+        if ($pct -lt 0) { $pct = 0 }
+        if ($pct -gt 100) { $pct = 100 }
+        return [int][Math]::Round($pct)
+    } catch { return -1 }
+}
+
+function Get-MemPercent {
+    if (-not $script:nativeOk) { return -1 }
+    try {
+        $m = New-Object 'TP2.Sys+MEMSTAT'
+        if (-not [TP2.Sys]::GlobalMemoryStatusEx($m)) { return -1 }
+        return [int]$m.dwMemoryLoad
+    } catch { return -1 }
+}
+
+function Update-Stat {
+    if (-not $script:featMonitor) {
+        $islandStat.Visibility = 'Collapsed'
+        return
+    }
+    $islandStat.Visibility = 'Visible'
+    $c = Get-CpuPercent
+    $m = Get-MemPercent
+    $statCpu.Text = if ($c -ge 0) { "CPU $c%" } else { 'CPU --' }
+    $statMem.Text = if ($m -ge 0) { "内存 $m%" } else { '内存 --' }
+    # 过 80% 转红：不用点开任何东西就知道该关几个程序了
+    $statCpu.Foreground = if ($c -ge 80) { $brushStatHot } else { $brushStatOk }
+    $statMem.Foreground = if ($m -ge 80) { $brushStatHot } else { $brushStatOk }
+}
+
+# 先空采一次建立基线，第一次 tick 就能给出真实数字
+[void](Get-CpuPercent)
+Update-Stat
+$script:statTimer = New-Object System.Windows.Threading.DispatcherTimer
+$script:statTimer.Interval = [TimeSpan]::FromMilliseconds([Math]::Max(1000, $script:monInterval))
+$script:statTimer.Add_Tick({ Update-Stat })
+if ($script:featMonitor) { $script:statTimer.Start() }
+
+# ---------------------------------------------------------------- Win 键伴生
+# 目标是"融合进按 Win 后弹出的那个界面"。勘察结果：Win10 开始菜单是 XAML 岛，
+# EnumWindows 枚举不到它的窗口，UIAutomation 的根节点下也没有它，连"是否打开"
+# 都没有官方接口。所以不去改它、也不装键盘钩子（钩子回调跑在钩子线程上，
+# 线程一卡就是全系统卡键），改成"跟着 Win 键一起出现"：
+# 轮询 GetAsyncKeyState 认一次 Win 单击，然后把面板贴到开始菜单右边。
+# 按 Win 的那一下，开始菜单会把前台抢到 Shell_TrayWnd，用这个当"菜单真的开了"的判据。
+$script:winSeenTaps = 0
+$script:winLostFg   = 0
+$script:trayHwnd    = [IntPtr]::Zero
+$script:ownHwnd     = [IntPtr]::Zero
+
+$script:winTimer = New-Object System.Windows.Threading.DispatcherTimer
+$script:winTimer.Interval = [TimeSpan]::FromMilliseconds(80)
+$script:winTimer.Add_Tick({
+    if (-not $script:nativeOk) { return }
+
+    # 1) 后台线程数到了新的 Win 单击。这里只读计数，漏不掉也拖不慢。
+    if ($script:featWinkey) {
+        $taps = [TP2.Watch]::TapCount
+        if ($taps -ne $script:winSeenTaps) {
+            $script:winSeenTaps = $taps
+            if (-not $script:expanded -and -not $script:animating) {
+                $script:winMode = $true
+                Peek-To $false
+                Expand-Panel
+                Write-Trace ('winkey: attach (tap #{0})' -f $taps)
+            } else {
+                Write-Trace ('winkey: tap #{0} ignored (already open)' -f $taps)
+            }
+        }
+    }
+
+    # 2) 伴生展开状态下跟着开始菜单走：前台离开任务栏就等于菜单收了。
+    #    但"前台换成面板自己"不算——用户点面板里的工具时面板会激活，
+    #    这时候收起来就变成"点一下就没了"。
+    if ($script:winMode -and $script:expanded -and -not $script:animating) {
+        $fg = [IntPtr]::Zero
+        try { $fg = [TP2.Sys]::GetForegroundWindow() } catch { }
+        if ($fg -eq $script:trayHwnd -or $fg -eq $script:ownHwnd) {
+            $script:winLostFg = 0
+        } else {
+            $script:winLostFg++
+            if ($script:winLostFg -ge 5) {
+                $script:winLostFg = 0
+                Collapse-Panel
+                Write-Trace 'winkey: menu closed, collapse'
+            }
+        }
+    }
+})
+
+try { $script:trayHwnd = [TP2.Sys]::FindWindow('Shell_TrayWnd', $null) } catch { }
+Write-Trace ('island ready; tray=0x{0:X}' -f $script:trayHwnd.ToInt64())
 
 # ---------------------------------------------------------------- 全局热键
 # 想直接拿 Win 键唤起，但单击 Win 键是系统的开始菜单，抢它要装全局键盘钩子，
@@ -2473,6 +2752,7 @@ $win.Add_Closed({
 $win.Add_ContentRendered({
     # 窗口有 HWND 了，先挂热键
     Register-Hotkey
+    try { $script:ownHwnd = (New-Object System.Windows.Interop.WindowInteropHelper($win)).Handle } catch { }
     # 首帧已经画出来了：通知 exe 把启动动画收掉，然后开始补图标
     try {
         $evName = if ($env:TOOLSPANEL_READY) { $env:TOOLSPANEL_READY } else { 'Local\ToolsPanelReady' }
@@ -2493,11 +2773,27 @@ $win.Add_ContentRendered({
         $script:peekLastIn = [Environment]::TickCount
         $script:peekTimer.Start()
     }
+    # Win 键监视线程：只要开着伴生，就让后台线程转起来
+    if ($script:featWinkey -and $script:nativeOk) {
+        try {
+            $script:trayHwnd = [TP2.Sys]::FindWindow('Shell_TrayWnd', $null)
+            [TP2.Watch]::Start($script:trayHwnd)
+            $script:winSeenTaps = [TP2.Watch]::TapCount
+        } catch { Write-Trace ('winkey start failed: ' + $_.Exception.Message) }
+        $script:winTimer.Start()
+        Write-Trace ('winkey: watcher started tray=0x{0:X}' -f $script:trayHwnd.ToInt64())
+    }
     Write-WindowPos
     # 调试用：设 TP_SHOWFEAT=1 启动时直接弹出功能窗，方便截图核对
     if ($env:TP_SHOWFEAT) {
         $win.Dispatcher.BeginInvoke([Action]{
             try { Show-FeatureWindow } catch { Write-Trace ('featwin error: ' + $_.Exception.Message) }
+        }, [System.Windows.Threading.DispatcherPriority]::Background) | Out-Null
+    }
+    # 调试用：设 TP_WINMODE=1 直接用伴生布局展开，不必真按 Win
+    if ($env:TP_WINMODE) {
+        $win.Dispatcher.BeginInvoke([Action]{
+            try { $script:winMode = $true; Peek-To $false; Expand-Panel } catch { Write-Trace ('winmode error: ' + $_.Exception.Message) }
         }, [System.Windows.Threading.DispatcherPriority]::Background) | Out-Null
     }
 })

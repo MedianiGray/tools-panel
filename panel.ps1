@@ -24,7 +24,7 @@ $here = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvoca
 # 设了 TOOLSPANEL_HOME 就以它为准；直接跑脚本时该变量为空，行为与原来一致。
 $configRoot = if ($env:TOOLSPANEL_HOME) { $env:TOOLSPANEL_HOME } else { $here }
 $cfgPath = Join-Path $configRoot 'config.json'
-$script:version = '1.13.0'
+$script:version = '1.14.0'
 # 脚本自己的路径：提权重启时要按原样再拉一遍（exe 里跑时 $PSCommandPath 指向释放出来的 runtime\panel.ps1）
 $script:selfPath = $PSCommandPath
 # 保存后自动重启时置 true，避免关窗回调把「正在退出」误当成用户拖过窗口
@@ -4724,6 +4724,141 @@ function Show-CleanLogWindow {
 $script:pageApplyPath = Join-Path $configRoot 'pagefile-apply.ps1'
 $script:pageResultPath = Join-Path $configRoot 'pagefile-result.txt'
 
+# 盘符 -> 物理介质。页面文件落在机械盘上，每次硬缺页都多等几十毫秒，
+# 这是"内存看着还够、机器就是卡"最容易被漏掉的成因——容量对、位置错。
+# Get-PhysicalDisk 给的是物理盘，还得经 Get-Partition 落到盘符这一层。
+function Get-DiskMediaMap {
+    $m = @{}
+    try {
+        $pd = @{}
+        foreach ($p in @(Get-PhysicalDisk -ErrorAction Stop)) {
+            $pd[[int]$p.DeviceId] = $p
+        }
+        foreach ($pt in @(Get-Partition -ErrorAction Stop)) {
+            if (-not $pt.DriveLetter) { continue }
+            $k = ([string]$pt.DriveLetter).TrimEnd(':') + ':'
+            $d = $pd[[int]$pt.DiskNumber]
+            if ($null -eq $d) { continue }
+            $mt = [string]$d.MediaType
+            if ($mt -eq 'SSD') { $mt = 'SSD' }
+            elseif ($mt -eq 'HDD') { $mt = 'HDD' }
+            elseif ([string]::IsNullOrWhiteSpace($mt) -or $mt -eq 'Unspecified') { $mt = '未知' }
+            $m[$k] = [pscustomobject]@{
+                Media = $mt
+                Disk  = [int]$pt.DiskNumber
+                Model = [string]$d.FriendlyName
+                Bus   = [string]$d.BusType
+            }
+        }
+    } catch { }
+    return $m
+}
+
+# 内存压力：提交量百分比只是"账够不够"，回答不了"会不会卡"。
+# 会卡的两个信号是硬缺页（真的要去页面文件把页读回来）和物理可用率；
+# 再加上待机/已修改/空闲页，能看出系统是在腾挪还是在真吃紧。
+# 另外把近七天的内存耗尽事件和崩溃转储配置一并带出来，这是判断的实证底。
+function Get-MemPressure {
+    $o = [ordered]@{
+        hardFault   = -1.0
+        softFault   = -1.0
+        pagesOut    = -1.0
+        physFreePct = 0.0
+        standbyGB   = 0.0
+        modifiedGB  = 0.0
+        freeZeroGB  = 0.0
+        poolPagedGB = 0.0
+        poolNonGB   = 0.0
+        pfUsePct    = -1.0
+        pfPeakPct   = -1.0
+        top         = @()
+        crash       = $null
+        exhaust     = $null
+        error       = ''
+    }
+
+    # 一次取全：Get-Counter 每次调用有固定的半秒级开销，分十次调会把整页拖到五秒
+    try {
+        $ctr = @(
+            '\Memory\Pages Input/sec'
+            '\Memory\Page Faults/sec'
+            '\Memory\Pages Output/sec'
+            '\Memory\Standby Cache Normal Priority Bytes'
+            '\Memory\Modified Page List Bytes'
+            '\Memory\Free & Zero Page List Bytes'
+            '\Memory\Pool Paged Bytes'
+            '\Memory\Pool Nonpaged Bytes'
+            '\Paging File(_Total)\% Usage'
+            '\Paging File(_Total)\% Usage Peak'
+        )
+        $smp = (Get-Counter -Counter $ctr -MaxSamples 1 -ErrorAction Stop).CounterSamples
+        foreach ($s in $smp) {
+            $nm = [string]$s.Path
+            $ix = $nm.LastIndexOf('\')
+            if ($ix -ge 0) { $nm = $nm.Substring($ix + 1) }
+            switch ($nm.Trim().ToLower()) {
+                'pages input/sec' { $o.hardFault = [double]$s.CookedValue }
+                'page faults/sec' { $o.softFault = [double]$s.CookedValue }
+                'pages output/sec' { $o.pagesOut = [double]$s.CookedValue }
+                'standby cache normal priority bytes' { $o.standbyGB = [double]$s.CookedValue / 1GB }
+                'modified page list bytes' { $o.modifiedGB = [double]$s.CookedValue / 1GB }
+                'free & zero page list bytes' { $o.freeZeroGB = [double]$s.CookedValue / 1GB }
+                'pool paged bytes' { $o.poolPagedGB = [double]$s.CookedValue / 1GB }
+                'pool nonpaged bytes' { $o.poolNonGB = [double]$s.CookedValue / 1GB }
+                '% usage' { $o.pfUsePct = [double]$s.CookedValue }
+                '% usage peak' { $o.pfPeakPct = [double]$s.CookedValue }
+            }
+        }
+    } catch { $o.error = $_.Exception.Message }
+
+    try {
+        $os = Get-CimInstance Win32_OperatingSystem -ErrorAction Stop
+        $tv = [double]$os.TotalVisibleMemorySize
+        if ($tv -gt 0) { $o.physFreePct = [double]$os.FreePhysicalMemory / $tv * 100 }
+    } catch { }
+
+    try {
+        $o.top = @(Get-Process -ErrorAction SilentlyContinue |
+            Sort-Object WorkingSet64 -Descending |
+            Select-Object -First 5 |
+            ForEach-Object {
+                [pscustomobject]@{
+                    Name = [string]$_.ProcessName
+                    WSMB = [double]$_.WorkingSet64 / 1MB
+                }
+            })
+    } catch { }
+
+    # 内核/完整转储要靠系统盘的页面文件落盘；页面文件全在别的盘、又没配
+    # DedicatedDumpFile 时，蓝屏后 MEMORY.DMP 是写不出来的（本机 12-17 就踩过）
+    try {
+        $cc = Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\CrashControl' -ErrorAction Stop
+        $o.crash = [pscustomobject]@{
+            Enabled    = [int]$cc.CrashDumpEnabled
+            DumpFile   = [string]$cc.DumpFile
+            Dedicated  = [string]$cc.DedicatedDumpFile
+        }
+    } catch { }
+
+    try {
+        $evs = @(Get-WinEvent -FilterHashtable @{
+                LogName      = 'System'
+                ProviderName = 'Microsoft-Windows-Resource-Exhaustion-Detector'
+                Id           = 2004
+                StartTime    = (Get-Date).AddDays(-7)
+            } -MaxEvents 50 -ErrorAction SilentlyContinue)
+        if ($evs.Count -gt 0) {
+            $o.exhaust = [pscustomobject]@{
+                Count = $evs.Count
+                Last  = $evs[0].TimeCreated
+                Text  = [string]$evs[0].Message
+            }
+        }
+    } catch { }
+
+    return [pscustomobject]$o
+}
+
 function Get-PageFileInfo {
     # 页面文件的"设置值"以注册表 PagingFiles 为准：WMI 在配置被删后会自己编一条
     # C:\pagefile.sys 0 0 出来，看着像真的，其实不是。实际占用/峰值才读 WMI。
@@ -4993,6 +5128,9 @@ function New-FootBtn($text, $bg, $fg, [int]$padH = 13) {
 # 重画摘要 + 调度判断 + 页面文件列表。返回这次读到的快照，外面拿它填盘符按钮和推荐值。
 function Fill-PageBody($body, $status) {
     $info = Get-PageFileInfo
+    # 压力采样有秒级开销，由外面异步填到 $body.Tag 上；这里只读，不阻塞界面
+    $mp = $body.Tag
+    $media = Get-DiskMediaMap
     $body.Children.Clear()
 
     $pct = 0.0
@@ -5078,31 +5216,154 @@ function Fill-PageBody($body, $status) {
     $managedTxt = if ($info.autoManaged) { '是（Windows 自己管）' } else { '否' }
     & $addRow '页面文件' ('{0} 个 · 实际 {1:0.0} GB' -f @($info.entries).Count, $allocTot) ('系统托管 ' + $managedTxt) ''
 
+    # ---------------- 内存压力 ----------------
+    # 这一块回答的是"会不会卡"，不是"账够不够"。硬缺页是唯一直接反映
+    # "物理内存不够、必须回页面文件取"的实时量；等提交量到 90% 才告警，
+    # 机器早在 45% 的时候就已经在反复换页了。
+    $pf = New-Object System.Windows.Controls.Border
+    $pf.CornerRadius = '10'
+    $pf.Background = New-Brush $theme.card
+    $pf.BorderBrush = New-Brush $theme.border
+    $pf.BorderThickness = '1'
+    $pf.Padding = '14,9,14,9'
+    $pf.Margin = '0,8,0,0'
+    $pfSp = New-Object System.Windows.Controls.StackPanel
+    $pf.Child = $pfSp
+    [void]$body.Children.Add($pf)
+
+    $pfHead = New-Object System.Windows.Controls.TextBlock
+    $pfHead.Text = '内存压力'
+    $pfHead.FontFamily = 'Microsoft YaHei UI'
+    $pfHead.FontSize = 10.5
+    $pfHead.Foreground = New-Brush $theme.faint
+    $pfHead.Margin = '0,0,0,6'
+    [void]$pfSp.Children.Add($pfHead)
+
+    if ($null -eq $mp) {
+        $wt = New-Object System.Windows.Controls.TextBlock
+        $wt.Text = '采样中…（性能计数器要读一秒左右，读完自动补上）'
+        $wt.FontFamily = 'Microsoft YaHei UI'
+        $wt.FontSize = 11
+        $wt.Foreground = New-Brush $theme.faint
+        [void]$pfSp.Children.Add($wt)
+    } else {
+        $hardCol = $theme.muted
+        if ($mp.hardFault -ge 500) { $hardCol = '#FF5C5C' }
+        elseif ($mp.hardFault -ge 200) { $hardCol = '#F0B429' }
+        $physCol = $theme.muted
+        if ($mp.physFreePct -lt 10) { $physCol = '#FF5C5C' }
+        elseif ($mp.physFreePct -lt 20) { $physCol = '#F0B429' }
+        $pfCol = $theme.muted
+        if ($mp.pfUsePct -ge 80) { $pfCol = '#FF5C5C' }
+        elseif ($mp.pfUsePct -ge 60) { $pfCol = '#F0B429' }
+
+        $mkPair = {
+            param($k1, $v1, $c1, $k2, $v2, $c2)
+            $g = New-Object System.Windows.Controls.Grid
+            $g.Margin = '0,0,0,3'
+            foreach ($w in @('58', '116', '62', '*')) {
+                $cd = New-Object System.Windows.Controls.ColumnDefinition
+                if ($w -eq '*') { $cd.Width = $w } else { $cd.Width = [string]$w }
+                [void]$g.ColumnDefinitions.Add($cd)
+            }
+            $a = New-Object System.Windows.Controls.TextBlock
+            $a.Text = $k1; $a.FontFamily = 'Microsoft YaHei UI'; $a.FontSize = 10.5
+            $a.Foreground = New-Brush $theme.muted; $a.VerticalAlignment = 'Center'
+            [void]$g.Children.Add($a)
+            $b = New-Object System.Windows.Controls.TextBlock
+            $b.Text = $v1; $b.FontFamily = 'Consolas'; $b.FontSize = 11.5
+            $b.Foreground = New-Brush $c1; $b.VerticalAlignment = 'Center'
+            [System.Windows.Controls.Grid]::SetColumn($b, 1); [void]$g.Children.Add($b)
+            $c = New-Object System.Windows.Controls.TextBlock
+            $c.Text = $k2; $c.FontFamily = 'Microsoft YaHei UI'; $c.FontSize = 10.5
+            $c.Foreground = New-Brush $theme.muted; $c.VerticalAlignment = 'Center'
+            [System.Windows.Controls.Grid]::SetColumn($c, 2); [void]$g.Children.Add($c)
+            $d = New-Object System.Windows.Controls.TextBlock
+            $d.Text = $v2; $d.FontFamily = 'Consolas'; $d.FontSize = 11.5
+            $d.Foreground = New-Brush $c2; $d.VerticalAlignment = 'Center'
+            [System.Windows.Controls.Grid]::SetColumn($d, 3); [void]$g.Children.Add($d)
+            [void]$pfSp.Children.Add($g)
+        }
+
+        $hf = if ($mp.hardFault -lt 0) { '—' } else { '{0:0} 页/秒' -f $mp.hardFault }
+        & $mkPair '硬缺页' $hf $hardCol '物理可用' ('{0:0.0}%' -f $mp.physFreePct) $physCol
+        & $mkPair '待机缓存' ('{0:0.00} GB' -f $mp.standbyGB) $theme.muted '已修改页' ('{0:0.00} GB' -f $mp.modifiedGB) $theme.muted
+        $pfu = if ($mp.pfUsePct -lt 0) { '—' } else { '{0:0.0}%{1}' -f $mp.pfUsePct, $(if ($mp.pfPeakPct -ge 0) { ' / 峰 {0:0.0}%' -f $mp.pfPeakPct } else { '' }) }
+        & $mkPair '页面文件' $pfu $pfCol '空闲页' ('{0:0.00} GB' -f $mp.freeZeroGB) $theme.muted
+
+        # 谁在吃——12-08 那天系统报的就是 python / pip_main / Doubao 这三家
+        if (@($mp.top).Count -gt 0) {
+            $tl = (@($mp.top) | ForEach-Object { '{0} {1:0}M' -f $_.Name, $_.WSMB }) -join '   '
+            $tt = New-Object System.Windows.Controls.TextBlock
+            $tt.Text = '占用前五  ' + $tl
+            $tt.FontFamily = 'Microsoft YaHei UI'
+            $tt.FontSize = 10
+            $tt.Foreground = New-Brush $theme.faint
+            $tt.TextWrapping = 'Wrap'
+            $tt.Margin = '0,3,0,0'
+            [void]$pfSp.Children.Add($tt)
+        }
+    }
+
     # ---------------- 调度判断 ----------------
+    # 分三层挑问题：先看位置/容量/转储这类硬约束（跟百分比无关），
+    # 再看实时压力（硬缺页、物理可用），最后才看提交量这笔账。
     $judge = ''
     $judgeCol = $theme.muted
     # 阈值从实际配置取，别在文案里写死 85——用户改了阈值这句话就对不上了
     $thr = [double]$script:autoThreshold
     if ($thr -le 0) { $thr = 85 }
+
     $lowDisk = @()
+    $onHdd = @()
     foreach ($e in $info.entries) {
         $dv = $info.drives | Where-Object { $_.Letter -eq $e.Drive } | Select-Object -First 1
         if ($dv -and ($dv.FreeGB * 1024) -lt 300) { $lowDisk += ('{0} 只剩 {1:0} MB' -f $e.Drive, ($dv.FreeGB * 1024)) }
+        $md = $media[$e.Drive]
+        if ($md -and $md.Media -eq 'HDD') { $onHdd += $e.Drive }
     }
-    if ($info.autoManaged) {
-        $judge = ('系统正在托管页面文件，放哪、多大由 Windows 定，注册表里只剩 ?:\pagefile.sys 这条占位。眼下实际在用 {0} 个、共 {1:0.0} GB。想钉死到指定盘：下面选盘、填大小、点应用。' -f @($info.entries).Count, $allocTot)
-    } elseif (@($info.entries).Count -eq 0) {
-        $judge = '现在一个页面文件都没有。物理内存吃满时程序会直接申请失败，7.4 GB 内存的机器不建议这么跑。'
-        $judgeCol = '#F0B429'
-    } elseif ($pct -ge 90) {
-        $judge = ('提交量已经 {0:0.0}%，再涨就要内存不足了。要么把页面文件挪到空间大的盘，要么现在点一次加速。' -f $pct)
+
+    $bad = @()
+    $warn = @()
+    if ($onHdd.Count -gt 0) {
+        $bad += ('{0} 的页面文件在机械盘上，每次换页多等几十毫秒——容量不缺，位置错了' -f ($onHdd -join '、'))
+    }
+    if ($mp) {
+        if ($mp.hardFault -ge 500) { $bad += ('硬缺页 {0:0} 页/秒，进程在不停把页从页面文件读回来' -f $mp.hardFault) }
+        elseif ($mp.hardFault -ge 200) { $warn += ('硬缺页 {0:0} 页/秒偏高，物理内存正被反复挤压' -f $mp.hardFault) }
+        if ($mp.physFreePct -lt 10) { $bad += ('物理可用只剩 {0:0.0}%' -f $mp.physFreePct) }
+        elseif ($mp.physFreePct -lt 20) { $warn += ('物理可用 {0:0.0}%，偏紧' -f $mp.physFreePct) }
+    }
+    if ($lowDisk.Count -gt 0) { $bad += ('{0}，页面文件顶到盘满，写盘会失败' -f ($lowDisk -join '，')) }
+    if (@($info.entries).Count -eq 0) { $bad += '一个页面文件都没有，物理内存吃满时程序直接申请失败' }
+    if ($pct -ge 90) { $bad += ('提交量 {0:0.0}%，再涨就是内存不足' -f $pct) }
+
+    # 崩溃转储：内核/完整/自动转储都要靠系统盘的页面文件落盘。
+    # 页面文件全在别的盘、又没配 DedicatedDumpFile，蓝屏后转储就写不出来。
+    if ($mp -and $mp.crash -and ($mp.crash.Enabled -in 1, 2, 7)) {
+        $sysPf = @($info.entries | Where-Object { $_.Drive -eq 'C:' })
+        if (@($sysPf).Count -eq 0 -and [string]::IsNullOrWhiteSpace([string]$mp.crash.Dedicated)) {
+            $dn = if ($mp.crash.Enabled -eq 1) { '完整转储' } elseif ($mp.crash.Enabled -eq 2) { '内核转储' } else { '自动转储' }
+            $warn += ('崩溃转储设成了{0}，但 C: 上没有页面文件、也没配 DedicatedDumpFile，蓝屏后转储写不出来（12-17 那次就没留下 MEMORY.DMP）' -f $dn)
+        }
+    }
+
+    if ($bad.Count -gt 0) {
+        $judge = ($bad -join '；') + '。'
         $judgeCol = '#FF5C5C'
-    } else {
-        $judge = ('提交量 {0:0.0}%，离 {1:0}% 的加速阈值还有 {2:0.0} 个点。「电脑加速」过线时按当前档位回收工作集，两次之间至少隔 300 秒。' -f $pct, $thr, [Math]::Max([double]0, ($thr - $pct)))
-    }
-    if ($lowDisk.Count -gt 0) {
-        $judge = $judge + (' 注意：{0}，页面文件已经顶到盘满，写盘会失败。' -f ($lowDisk -join '，'))
+    } elseif ($warn.Count -gt 0) {
+        $judge = ($warn -join '；') + '。'
         $judgeCol = '#F0B429'
+    } elseif ($info.autoManaged) {
+        $judge = ('系统托管着页面文件，放哪、多大由 Windows 定。眼下 {0} 个共 {1:0.0} GB，提交量 {2:0.0}%，硬缺页 {3}，没有真实压力。想钉死到指定盘：下面选盘、填大小、点应用。' -f @($info.entries).Count, $allocTot, $pct, $(if ($mp -and $mp.hardFault -ge 0) { '{0:0} 页/秒' -f $mp.hardFault } else { '—' }))
+    } else {
+        $judge = ('提交量 {0:0.0}%，硬缺页 {1}，物理可用 {2}。账还宽，位置和介质都正常。' -f $pct, $(if ($mp -and $mp.hardFault -ge 0) { '{0:0} 页/秒' -f $mp.hardFault } else { '—' }), $(if ($mp) { '{0:0.0}%' -f $mp.physFreePct } else { '—' }))
+    }
+
+    # 近七天真报过内存不足，就把这条实证直接摆在判断句后面，比任何推算都硬
+    if ($mp -and $mp.exhaust) {
+        $hrs = [Math]::Round(((Get-Date) - $mp.exhaust.Last).TotalHours, 1)
+        $judge = $judge + (' 近七天系统报过 {0} 次内存不足，最近一次在 {1} 小时前。' -f $mp.exhaust.Count, $hrs)
     }
     $jt = New-Object System.Windows.Controls.TextBlock
     $jt.Text = $judge
@@ -5114,7 +5375,7 @@ function Fill-PageBody($body, $status) {
     [void]$body.Children.Add($jt)
 
     # ---------------- 页面文件列表 ----------------
-    $cols = @(56, 150, 92, 184)
+    $cols = @(44, 58, 128, 88, 158)
     $mkRow = {
         param($isHead)
         $g = New-Object System.Windows.Controls.Grid
@@ -5144,9 +5405,10 @@ function Fill-PageBody($body, $status) {
 
     $hg = & $mkRow $true
     [void](& $put $hg '盘' 0 'Microsoft YaHei UI' 10 $theme.faint '')
-    [void](& $put $hg '设置 初始-最大' 1 'Microsoft YaHei UI' 10 $theme.faint '')
-    [void](& $put $hg '实际分配' 2 'Microsoft YaHei UI' 10 $theme.faint '')
-    [void](& $put $hg '已用 · 峰值' 3 'Microsoft YaHei UI' 10 $theme.faint '')
+    [void](& $put $hg '介质' 1 'Microsoft YaHei UI' 10 $theme.faint '')
+    [void](& $put $hg '设置 初始-最大' 2 'Microsoft YaHei UI' 10 $theme.faint '')
+    [void](& $put $hg '实际分配' 3 'Microsoft YaHei UI' 10 $theme.faint '')
+    [void](& $put $hg '已用 · 峰值' 4 'Microsoft YaHei UI' 10 $theme.faint '')
     [void]$body.Children.Add($hg)
 
     if (@($info.entries).Count -eq 0) {
@@ -5162,10 +5424,15 @@ function Fill-PageBody($body, $status) {
     foreach ($e in $info.entries) {
         $row = & $mkRow $false
         [void](& $put $row ($e.Drive.TrimEnd(':')) 0 'Consolas' 11.5 $theme.text '')
+        $md = $media[$e.Drive]
+        $mediaTxt = if ($md) { $md.Media } else { '—' }
+        $mediaCol = if ($md -and $md.Media -eq 'HDD') { '#FF5C5C' } elseif ($md -and $md.Media -eq 'SSD') { $theme.muted } else { $theme.faint }
+        $mtb = & $put $row $mediaTxt 1 'Consolas' 10 $mediaCol ''
+        if ($md) { $mtb.ToolTip = ('{0} · 物理磁盘 {1} · {2}' -f $md.Model, $md.Disk, $md.Bus) }
         $setTxt = if ($e.InitMB -lt 0) { '系统决定' } elseif ($e.InitMB -eq 0 -and $e.MaxMB -eq 0) { '未设定' } else { ('{0} - {1}' -f $e.InitMB, $e.MaxMB) }
-        [void](& $put $row $setTxt 1 'Consolas' 10.5 $theme.muted '')
-        [void](& $put $row ('{0:0.0} GB' -f ($e.AllocMB / 1024)) 2 'Consolas' 10.5 $theme.muted '')
-        [void](& $put $row ('{0:0.0} · {1:0.0} GB' -f ($e.UsedMB / 1024), ($e.PeakMB / 1024)) 3 'Consolas' 10.5 $theme.faint '')
+        [void](& $put $row $setTxt 2 'Consolas' 10.5 $theme.muted '')
+        [void](& $put $row ('{0:0.0} GB' -f ($e.AllocMB / 1024)) 3 'Consolas' 10.5 $theme.muted '')
+        [void](& $put $row ('{0:0.0} · {1:0.0} GB' -f ($e.UsedMB / 1024), ($e.PeakMB / 1024)) 4 'Consolas' 10.5 $theme.faint '')
 
         $nm = $e.Name
         $x = New-Object System.Windows.Controls.TextBlock
@@ -5205,8 +5472,8 @@ function Show-PageFileWindow {
     $pw.WindowStyle = 'None'
     $pw.AllowsTransparency = $true
     $pw.Background = 'Transparent'
-    $pw.Width = 600
-    $pw.Height = 524
+    $pw.Width = 620
+    $pw.Height = 706
     $pw.WindowStartupLocation = 'CenterScreen'
     $pw.Topmost = $true
     $pw.ShowInTaskbar = $false
@@ -5245,7 +5512,7 @@ function Show-PageFileWindow {
     $pgBody = New-Object System.Windows.Controls.StackPanel
     # 盘多的时候列表会变长，套一层滚动的，别把底下的按钮挤出窗口
     $pgScroll = New-Object System.Windows.Controls.ScrollViewer
-    $pgScroll.MaxHeight = 296
+    $pgScroll.MaxHeight = 392
     $pgScroll.VerticalScrollBarVisibility = 'Auto'
     $pgScroll.HorizontalScrollBarVisibility = 'Disabled'
     $pgScroll.Content = $pgBody
@@ -5263,6 +5530,20 @@ function Show-PageFileWindow {
     $pgStatus.Text = '点「应用」会弹一次 UAC，确认后立刻写进系统；页面文件要重启才重建。'
 
     $info0 = Fill-PageBody $pgBody $pgStatus
+
+    # 压力采样要读性能计数器，约一秒。放窗口渲染完成后再取，先让这一页出来，
+    # 取完自动重画一次——比窗口白屏一秒强。
+    $pgPressDone = $false
+    $pw.Add_ContentRendered({
+        if ($pgPressDone) { return }
+        $pgPressDone = $true
+        try {
+            $pgBody.Tag = Get-MemPressure
+            Fill-PageBody $pgBody $pgStatus | Out-Null
+        } catch { Write-Trace ('pressure error: ' + $_.Exception.Message) }
+    }.GetNewClosure())
+
+    $media0 = Get-DiskMediaMap
 
     # ---- 编辑区 ----
     $editCard = New-Object System.Windows.Controls.Border
@@ -5289,7 +5570,7 @@ function Show-PageFileWindow {
     [void]$editSp.Children.Add($driveRow)
 
     # 选中项放 hashtable：闭包对引用类型是共享的，写进去外面看得见
-    $state = @{ drive = '' }
+    $state = @{ drive = ''; freeGB = 0.0 }
 
     $driveBtns = @{}
     foreach ($d in $info0.drives) {
@@ -5302,11 +5583,23 @@ function Show-PageFileWindow {
         $b.Background = New-Brush $theme.input
         $bt = New-Object System.Windows.Controls.TextBlock
         $bt.FontFamily = 'Consolas'
-        $bt.FontSize = 11
+        $bt.FontSize = 10.5
         $bt.Foreground = New-Brush $theme.muted
-        $bt.Text = ('{0} {1:0.0}G' -f $d.Letter.TrimEnd(':'), $d.FreeGB)
+        $md0 = $media0[$d.Letter]
+        $mTag = if ($md0) { $md0.Media } else { '' }
+        $bt.Text = if ($mTag -ne '') {
+            '{0} {1:0.0}G {2}' -f $d.Letter.TrimEnd(':'), $d.FreeGB, $mTag
+        } else {
+            '{0} {1:0.0}G' -f $d.Letter.TrimEnd(':'), $d.FreeGB
+        }
         $b.Child = $bt
-        $b.ToolTip = ('{0} 总 {1:0.0} GB，剩 {2:0.00} GB' -f $d.Letter, $d.TotalGB, $d.FreeGB)
+        $tip = '{0} 总 {1:0.0} GB，剩 {2:0.00} GB' -f $d.Letter, $d.TotalGB, $d.FreeGB
+        if ($md0) {
+            $tip = $tip + ('；{0}（{1}）' -f $md0.Model, $md0.Media)
+            if ($md0.Media -eq 'HDD') { $tip = $tip + '——机械盘，换页延迟是固态的几十倍，不建议放页面文件' }
+        }
+        $b.ToolTip = $tip
+        if ($mTag -eq 'HDD') { $bt.Foreground = New-Brush '#F0B429' }
         $driveBtns[$d.Letter] = $b
         $dl = $d.Letter
         $paintDrive = {
@@ -5320,8 +5613,10 @@ function Show-PageFileWindow {
                 }
             }
         }.GetNewClosure()
+        $dfree = [double]$d.FreeGB
         $b.Add_MouseLeftButtonUp({
             $state.drive = $dl
+            $state.freeGB = $dfree
             & $paintDrive
         }.GetNewClosure())
         [void]$driveRow.Children.Add($b)
@@ -5343,8 +5638,14 @@ function Show-PageFileWindow {
     $lbI.Margin = '0,0,6,0'
     [void]$inRow.Children.Add($lbI)
 
+    # 推荐值按这台机器页面文件的历史峰值给，不按"1.5 倍物理内存"那条老经验：
+    # 7 GB 内存 + 多盘的机器上，老经验把盘塞满也治不了换页延迟。
+    $peakMb = 0.0
+    foreach ($pe in $info0.entries) { $peakMb += [double]$pe.PeakMB }
+    if ($peakMb -lt 1) { $peakMb = ($info0.commitUsed / 1MB) * 0.45 }
     $physMb = [int]($info0.physTotal * 1024)
-    $tbInit = New-MbBox $physMb
+    $recMb = [int]([Math]::Max([double]2048, [Math]::Round($peakMb * 1.2, 0)))
+    $tbInit = New-MbBox $recMb
     [void]$inRow.Children.Add($tbInit)
 
     $lbM = New-Object System.Windows.Controls.TextBlock
@@ -5356,7 +5657,7 @@ function Show-PageFileWindow {
     $lbM.Margin = '10,0,6,0'
     [void]$inRow.Children.Add($lbM)
 
-    $tbMax = New-MbBox ($physMb * 2)
+    $tbMax = New-MbBox $recMb
     [void]$inRow.Children.Add($tbMax)
 
     $lbU = New-Object System.Windows.Controls.TextBlock
@@ -5382,8 +5683,8 @@ function Show-PageFileWindow {
     $rt.Foreground = New-Brush $theme.accent
     $btnRec.Child = $rt
     $btnRec.Add_MouseLeftButtonUp({
-        $tbInit.Text = [string]$physMb
-        $tbMax.Text = [string]($physMb * 2)
+        $tbInit.Text = [string]$recMb
+        $tbMax.Text = [string]$recMb
     }.GetNewClosure())
     [void]$inRow.Children.Add($btnRec)
 
@@ -5393,7 +5694,24 @@ function Show-PageFileWindow {
     $hint.Foreground = New-Brush $theme.faint
     $hint.TextWrapping = 'Wrap'
     $hint.Margin = '0,7,0,0'
-    $hint.Text = ('这台机器 {0} GB 内存，按老规矩初始 ≈ 内存、最大 ≈ 两倍内存。设太小会在峰值时反复扩缩，设太大只是白占盘。' -f ('{0:0.0}' -f $info0.physTotal))
+    # 推荐值一回事，放不放得下是另一回事：本机固态只剩 C 5.0G / J 1.6G，
+    # 推荐 7.3G 根本没处放。这句必须说出来，否则用户照着填会直接失败。
+    $ssdCap = 0
+    $ssdBest = ''
+    foreach ($d in $info0.drives) {
+        $md = $media0[$d.Letter]
+        if ($md -and $md.Media -eq 'SSD') {
+            $cap = [int]([Math]::Max([double]0, ($d.FreeGB - 1.0)) * 1024)
+            if ($cap -gt $ssdCap) { $ssdCap = $cap; $ssdBest = $d.Letter }
+        }
+    }
+    $hintText = ('这台机器 {0} GB 内存，页面文件历史峰值 {1:0.0} GB，所以推荐 {2} MB、初始=最大。固定大小运行时不再扩缩，文件也就不会碎。老的「1.5 倍内存」在多盘机器上只会把盘塞满，治不了换页延迟。' -f ('{0:0.0}' -f $info0.physTotal), ($peakMb / 1024), $recMb)
+    if ($ssdCap -gt 0 -and $ssdCap -lt $recMb) {
+        $hintText = $hintText + (' 但固态盘眼下最多只放得下 {0} MB（{1} 盘，留 1 GB 余量），装不下推荐值——先腾空间，或就按 {0} 设，峰值余量会薄一些。' -f $ssdCap, $ssdBest.TrimEnd(':'))
+    } elseif ($ssdBest -eq '') {
+        $hintText = $hintText + ' 这台机器没识别到固态盘，页面文件放哪都会慢一截。'
+    }
+    $hint.Text = $hintText
     [void]$editSp.Children.Add($hint)
 
     # ---- 底部：状态 + 三个动作 ----
@@ -5437,6 +5755,15 @@ function Show-PageFileWindow {
         if ($iv -lt 16) { $pgStatus.Text = '初始别小于 16 MB，系统会拒。'; $pgStatus.Foreground = New-Brush '#F0B429'; return }
         if ($mx -lt $iv) { $pgStatus.Text = '最大不能小于初始。'; $pgStatus.Foreground = New-Brush '#F0B429'; return }
         if ($mx -gt 131072) { $pgStatus.Text = '最大超过 128 GB，Windows 不认。'; $pgStatus.Foreground = New-Brush '#F0B429'; return }
+        # 盘上真放不下就别写注册表——写完重启时会建不出来，比不写更糟
+        if ($state.freeGB -gt 0) {
+            $capMb = [int](($state.freeGB - 1.0) * 1024)
+            if ($mx -gt $capMb) {
+                $pgStatus.Text = ('{0} 只剩 {1:0.0} GB，最大只能设 {2} MB（留 1 GB 余量）。' -f $state.drive, $state.freeGB, $capMb)
+                $pgStatus.Foreground = New-Brush '#F0B429'
+                return
+            }
+        }
         $pgStatus.Text = '正在提权…'
         $pgStatus.Foreground = New-Brush $theme.faint
         $r = Invoke-PageFileChange 'set' $state.drive $iv $mx
@@ -5497,6 +5824,8 @@ function Show-PageFileWindow {
                         elseif ($el -is [System.Windows.Controls.TextBox]) { [void]$lines.Add($ind + '[' + $el.Text + ']') }
                         # Border 装的是 Child（单个），不是 Children；只走 Children 会漏掉整张摘要卡
                         if ($el -is [System.Windows.Controls.Border] -and $el.Child) { & $walk $el.Child $ind }
+                        # ScrollViewer / ContentControl 的内容挂在 .Content 上，不走这条整块滚动区都会漏
+                        if ($el -is [System.Windows.Controls.ContentControl] -and $el.Content -is [System.Windows.UIElement]) { & $walk $el.Content $ind }
                         if ($el.Children) { foreach ($ch in $el.Children) { & $walk $ch ($ind + '  ') } }
                     }
                     & $walk $pgSp ''

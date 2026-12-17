@@ -24,7 +24,7 @@ $here = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvoca
 # 设了 TOOLSPANEL_HOME 就以它为准；直接跑脚本时该变量为空，行为与原来一致。
 $configRoot = if ($env:TOOLSPANEL_HOME) { $env:TOOLSPANEL_HOME } else { $here }
 $cfgPath = Join-Path $configRoot 'config.json'
-$script:version = '1.9.0'
+$script:version = '1.11.0'
 # 脚本自己的路径：提权重启时要按原样再拉一遍（exe 里跑时 $PSCommandPath 指向释放出来的 runtime\panel.ps1）
 $script:selfPath = $PSCommandPath
 # 保存后自动重启时置 true，避免关窗回调把「正在退出」误当成用户拖过窗口
@@ -64,6 +64,9 @@ function New-DefaultConfig {
         # 电脑加速：只有内存真的高了才动手，动完留一段冷却，避免在两三 G 之间来回抖。
         # threshold 是百分比，cooldownSec 是两次加速之间的最短间隔。
         boost       = [ordered]@{ threshold = 85; cooldownSec = 300 }
+        # 阈值提醒：某项压过阈值时胶囊转红并亮一个感叹号，回落到阈值以下 5 个点才复位
+        # （滞回，不然在阈值上下来回抖会闪个不停）。netKB 填 0 表示不提醒网速。
+        warn        = [ordered]@{ cpu = 90; mem = 90; temp = 85; netKB = 0; cooldownSec = 300 }
         # Win 键伴生：开始菜单宽度、和面板之间留的缝、开始菜单之外再给面板留多少边
         winmode     = [ordered]@{ menuWidth = 640; gap = 16; margin = 24 }
         # 系统监视的采样间隔（毫秒）。太快没意义，太慢跳动明显。
@@ -184,6 +187,17 @@ $boostCfg = $cfg.boost
 if ($null -eq $boostCfg) { $boostCfg = [pscustomobject]@{ threshold = 85; cooldownSec = 300 } }
 $script:boostThreshold = [Math]::Max(50, [Math]::Min(98, [int]$boostCfg.threshold))
 $script:boostCooldown  = [Math]::Max(30, [int]$boostCfg.cooldownSec)
+
+$warnCfg = $cfg.warn
+if ($null -eq $warnCfg) { $warnCfg = [pscustomobject]@{ cpu = 90; mem = 90; temp = 85; netKB = 0; cooldownSec = 300 } }
+$script:warnCpu      = [Math]::Max(50, [Math]::Min(100, [int]$warnCfg.cpu))
+$script:warnMem      = [Math]::Max(50, [Math]::Min(100, [int]$warnCfg.mem))
+$script:warnTemp     = [Math]::Max(40, [Math]::Min(110, [int]$warnCfg.temp))
+$script:warnNetKB    = [int64]$warnCfg.netKB
+$script:warnCooldown = [Math]::Max(30, [int]$warnCfg.cooldownSec)
+# 当前处于告警态的指标；$warnAt 记上次触发时间用来做冷却
+$script:warnHot = @{}
+$script:warnAt  = @{}
 
 $peekCfg = $cfg.peek
 if ($null -eq $peekCfg) { $peekCfg = [pscustomobject]@{ delay = 900; reveal = 6; hotzone = 10 } }
@@ -410,7 +424,16 @@ namespace TP2 {
         public static double KBOut = 0;
         public static long TotalIn = 0;
         public static long TotalOut = 0;
+        // 本拍增量（字节）。历史流量账本靠它累加：TotalIn 只在进程生命周期内有效，
+        // 关了面板就归零，要跨重启记账就得自己攒。
+        public static long DeltaIn = 0;
+        public static long DeltaOut = 0;
         public static bool Ready = false;
+
+        // 待入账的增量。用 TakeDelta 取走并清零，而不是让调用方读 DeltaIn：
+        // 系统状态窗自己也会 Sample，两边都读的话同一段流量会被记两遍。
+        static long pendIn = 0;
+        static long pendOut = 0;
 
         static long lastIn = -1;
         static long lastOut = -1;
@@ -443,9 +466,20 @@ namespace TP2 {
                 KBOut = doo / 1024.0 / sec;
                 TotalIn += di;
                 TotalOut += doo;
+                DeltaIn = di;
+                DeltaOut = doo;
+                pendIn += di;
+                pendOut += doo;
                 Ready = true;
             }
             lastIn = inb; lastOut = outb; lastTick = now;
+        }
+
+        public static void TakeDelta(out long i, out long o) {
+            i = pendIn;
+            o = pendOut;
+            pendIn = 0;
+            pendOut = 0;
         }
     }
 
@@ -915,6 +949,8 @@ $xamlTemplate = @'
         <!-- 系统监视：CPU / 内存两个数字，关掉整块 Collapsed，不留空位 -->
         <StackPanel x:Name="IslandStat" Grid.Column="4" Orientation="Horizontal" VerticalAlignment="Center"
                     Margin="0,1,14,0" Visibility="Collapsed">
+          <TextBlock x:Name="StatWarn" Text="!" FontFamily="Consolas" FontSize="11" FontWeight="Bold"
+                     VerticalAlignment="Center" Margin="0,0,6,0" Visibility="Collapsed"/>
           <Border x:Name="StatCpuDot" Width="4" Height="4" CornerRadius="2" Background="@@G4@@"
                   VerticalAlignment="Center" Margin="0,1,5,0"/>
           <TextBlock x:Name="StatCpu" FontFamily="Consolas" FontSize="10.5" Foreground="@@FAINT@@"
@@ -1068,7 +1104,8 @@ $wa = [System.Windows.SystemParameters]::WorkArea
 $panelW = [Math]::Min([double]$winCfg.width,  $wa.Width  * [double]$winCfg.maxScreenRatio)
 $panelH = [Math]::Min([double]$winCfg.height, $wa.Height * [double]$winCfg.maxScreenRatio)
 # 460 是给「标题 + 计数 + CPU/内存 + 时钟 + 热键提示」并排留的宽度
-$islandW = 460.0
+# 再留 18：阈值告警时那个「!」是凭空插进状态区的，不预留就会把时钟挤出去
+$islandW = 478.0
 # 网速多一段 ↓↑ 要 90 左右；温度多 4 个字符要 30 左右。
 # 宁可整条变宽，也不把标题挤成省略号；两项都开就是 586。
 if ($script:featNet) { $islandW += 96.0 }
@@ -1129,6 +1166,7 @@ $islandStat  = $win.FindName('IslandStat')
 $statCpu     = $win.FindName('StatCpu')
 $statMem     = $win.FindName('StatMem')
 $statCpuDot  = $win.FindName('StatCpuDot')
+$statWarn    = $win.FindName('StatWarn')
 $statCpuSep  = $win.FindName('StatCpuSep')
 $statMemDot  = $win.FindName('StatMemDot')
 $statNetDot  = $win.FindName('StatNetDot')
@@ -2676,6 +2714,29 @@ $miSys.Template = $miTpl
 $miSys.Add_Click({ Show-SysStatus })
 if ($script:featMonitor -or $script:featNet) { [void]$islandCtx.Items.Insert(1, $miSys) }
 
+# 流量历史：跟网速绑在一起。不显示网速就不记账，所以那项关着时这个入口也不出现
+$miTraffic = New-Object System.Windows.Controls.MenuItem
+$miTraffic.Header = '流量历史…'
+$miTraffic.Template = $miTpl
+$miTraffic.Add_Click({ Show-TrafficWindow })
+if ($script:featNet) {
+    # 排在「系统状态」正下方：两个都是看数的窗，挨着放好找
+    $ixSys = $islandCtx.Items.IndexOf($miSys)
+    if ($ixSys -ge 0) { $islandCtx.Items.Insert($ixSys + 1, $miTraffic) }
+    else { [void]$islandCtx.Items.Insert(1, $miTraffic) }
+}
+
+# 阈值提醒：只要有三块数字里任意一块在看，就能设阈值
+$miWarn = New-Object System.Windows.Controls.MenuItem
+$miWarn.Header = '阈值提醒…'
+$miWarn.Template = $miTpl
+$miWarn.Add_Click({ Show-WarnWindow })
+if ($script:featMonitor -or $script:featNet -or $script:featTherm) {
+    $ixTraffic = $islandCtx.Items.IndexOf($miTraffic)
+    if ($ixTraffic -ge 0) { $islandCtx.Items.Insert($ixTraffic + 1, $miWarn) }
+    else { [void]$islandCtx.Items.Add($miWarn) }
+}
+
 # ---------------------------------------------------------------- 功能开关
 # 每一项都能单独关掉，关掉就等于这个功能不存在：
 # 只留工具面板本体、其余全关，它就只是一个普通的磁贴启动器。
@@ -3056,13 +3117,107 @@ function Format-Vol([double]$bytes) {
     return ('{0:0} KB' -f ($bytes / 1KB))
 }
 
+# ---------------------------------------------------------------- 流量账本
+# TrafficMonitor 用 history_traffic.dat 存历史流量，换周看。它存二进制，
+# 这里存一份 JSON：人能读懂，坏了能手改，换机器能直接拷。
+# 只记「开着面板并且开着网速」的那段时间——没采样就不知道走了多少流量，
+# 宁可账目偏少，也不去猜一个数字出来。
+$script:trafficPath = Join-Path $configRoot 'traffic.json'
+$script:traffic = $null
+$script:trafficDirty = 0
+$script:trafficKeepDays = 120
+
+function Read-Traffic {
+    $d = [ordered]@{ days = [ordered]@{}; totalIn = [int64]0; totalOut = [int64]0 }
+    try {
+        if (Test-Path -LiteralPath $script:trafficPath) {
+            $j = [IO.File]::ReadAllText($script:trafficPath, [Text.Encoding]::UTF8) | ConvertFrom-Json
+            if ($j.days) {
+                foreach ($p in $j.days.PSObject.Properties) {
+                    $d.days[$p.Name] = [ordered]@{ i = [int64]$p.Value.i; o = [int64]$p.Value.o }
+                }
+            }
+            if ($null -ne $j.totalIn)  { $d.totalIn  = [int64]$j.totalIn }
+            if ($null -ne $j.totalOut) { $d.totalOut = [int64]$j.totalOut }
+        }
+    } catch {
+        Write-Trace ('traffic read failed, start fresh: ' + $_.Exception.Message)
+    }
+    return $d
+}
+
+function Save-Traffic {
+    if ($null -eq $script:traffic) { return }
+    try {
+        # 只留最近 120 天：条数不封顶的话，一年后这个文件会变成几百 KB 的垃圾
+        $keys = @($script:traffic.days.Keys | Sort-Object)
+        if ($keys.Count -gt $script:trafficKeepDays) {
+            $drop = $keys[0..($keys.Count - $script:trafficKeepDays - 1)]
+            foreach ($k in $drop) { $script:traffic.days.Remove($k) }
+        }
+        $o = [ordered]@{
+            totalIn  = [int64]$script:traffic.totalIn
+            totalOut = [int64]$script:traffic.totalOut
+            days     = $script:traffic.days
+        }
+        [IO.File]::WriteAllText($script:trafficPath,
+            ($o | ConvertTo-Json -Depth 6),
+            (New-Object Text.UTF8Encoding $false))
+        $script:trafficDirty = 0
+    } catch {
+        Write-Trace ('traffic save failed: ' + $_.Exception.Message)
+    }
+}
+
+function Add-Traffic([int64]$din, [int64]$dout) {
+    if ($din -le 0 -and $dout -le 0) { return }
+    if ($null -eq $script:traffic) { $script:traffic = Read-Traffic }
+    $k = (Get-Date).ToString('yyyy-MM-dd')
+    if (-not $script:traffic.days.Contains($k)) {
+        $script:traffic.days[$k] = [ordered]@{ i = [int64]0; o = [int64]0 }
+    }
+    $day = $script:traffic.days[$k]
+    $day.i += $din
+    $day.o += $dout
+    $script:traffic.totalIn += $din
+    $script:traffic.totalOut += $dout
+    $script:trafficDirty++
+    # 30 秒落一次盘：太勤会磨盘，太懒关机会丢一大段
+    if ($script:trafficDirty -ge 30) { Save-Traffic }
+}
+
+# 从某一天（含）到现在的合计，返回 @(下行, 上行)
+function Get-TrafficFrom([datetime]$from) {
+    if ($null -eq $script:traffic) { $script:traffic = Read-Traffic }
+    $i = [int64]0; $o = [int64]0
+    foreach ($k in $script:traffic.days.Keys) {
+        $d = [datetime]::MinValue
+        if (-not [datetime]::TryParseExact($k, 'yyyy-MM-dd', $null,
+                [System.Globalization.DateTimeStyles]::None, [ref]$d)) { continue }
+        if ($d.Date -ge $from.Date) {
+            $i += [int64]$script:traffic.days[$k].i
+            $o += [int64]$script:traffic.days[$k].o
+        }
+    }
+    return @($i, $o)
+}
+
+# 一周从周一开始：TrafficMonitor 里那是可选项，这里是固定值——
+# 多一个设置项就多一处能配错的地方
+function Get-WeekStart {
+    $t = (Get-Date).Date
+    $dow = [int]$t.DayOfWeek          # 周日是 0
+    $back = if ($dow -eq 0) { 6 } else { $dow - 1 }
+    return $t.AddDays(-$back)
+}
+
 function Show-SysStatus {
     $sw = New-Object System.Windows.Window
     $sw.WindowStyle = 'None'
     $sw.AllowsTransparency = $true
     $sw.Background = 'Transparent'
     $sw.Width = 520
-    $sw.Height = 672
+    $sw.Height = 712
     $sw.WindowStartupLocation = 'CenterScreen'
     $sw.Topmost = $true
     $sw.ShowInTaskbar = $false
@@ -3204,6 +3359,23 @@ function Show-SysStatus {
     $netTotal.Margin = '0,6,0,0'
     $netTotal.Text = '本次运行累计 --'
     [void]$netSp.Children.Add($netTotal)
+
+    # 今日 / 本周：跨重启的账本，数据来自 traffic.json，不是内存里的计数器
+    $netToday = New-Object System.Windows.Controls.TextBlock
+    $netToday.FontFamily = 'Microsoft YaHei UI'
+    $netToday.FontSize = 10.5
+    $netToday.Foreground = New-Brush $theme.faint
+    $netToday.Margin = '0,3,0,0'
+    $netToday.Text = '今日 ↓ --  ·  ↑ --'
+    [void]$netSp.Children.Add($netToday)
+
+    $netWeek = New-Object System.Windows.Controls.TextBlock
+    $netWeek.FontFamily = 'Microsoft YaHei UI'
+    $netWeek.FontSize = 10.5
+    $netWeek.Foreground = New-Brush $theme.faint
+    $netWeek.Margin = '0,3,0,0'
+    $netWeek.Text = '本周 ↓ --  ·  ↑ --'
+    [void]$netSp.Children.Add($netWeek)
     [void]$sp.Children.Add($netCard)
 
     # ---- 五档清理 ----
@@ -3349,7 +3521,11 @@ function Show-SysStatus {
             $outKb = [double][TP2.Net]::KBOut
             $netNow.Text = ('↓ {0}/s    ↑ {1}/s' -f (Format-Speed $inKb), (Format-Speed $outKb))
             $netTotal.Text = ('本次运行累计  ↓ {0}  ·  ↑ {1}' -f (Format-Vol ([double][TP2.Net]::TotalIn)), (Format-Vol ([double][TP2.Net]::TotalOut)))
-        } catch { }
+            $ti = Get-TrafficFrom (Get-Date).Date
+            $wi = Get-TrafficFrom (Get-WeekStart)
+            $netToday.Text = ('今日  ↓ {0}  ·  ↑ {1}' -f (Format-Vol ([double]$ti[0])), (Format-Vol ([double]$ti[1])))
+            $netWeek.Text  = ('本周  ↓ {0}  ·  ↑ {1}' -f (Format-Vol ([double]$wi[0])), (Format-Vol ([double]$wi[1])))
+        } catch { Write-Trace ('sys refresh net failed: ' + $_.Exception.Message) }
 
         try {
             [TP2.Perf]::Sample()
@@ -3518,6 +3694,541 @@ function Show-SysStatus {
     })
 
     [void]$sw.ShowDialog()
+}
+
+# ---------------------------------------------------------------- 阈值提醒
+# 对应 TrafficMonitor 的 notify_tip：某项压过阈值就提醒。它弹气泡，这里不弹——
+# 胶囊本来就一直在屏幕上，把它染红比弹一个会被忽略的气泡更省事。
+function Show-WarnWindow {
+    $ww = New-Object System.Windows.Window
+    $ww.WindowStyle = 'None'
+    $ww.AllowsTransparency = $true
+    $ww.Background = 'Transparent'
+    $ww.Width = 430
+    $ww.Height = 322
+    $ww.WindowStartupLocation = 'CenterScreen'
+    $ww.Topmost = $true
+    $ww.ShowInTaskbar = $false
+
+    $card = New-Object System.Windows.Controls.Border
+    $card.CornerRadius = '16'
+    $card.Background = New-Brush $theme.background
+    $card.BorderBrush = New-Brush $theme.border
+    $card.BorderThickness = '1'
+    $card.Padding = '24,20,24,18'
+    $ww.Content = $card
+
+    $sp = New-Object System.Windows.Controls.StackPanel
+    $card.Child = $sp
+
+    $title = New-Object System.Windows.Controls.TextBlock
+    $title.Text = '阈值提醒'
+    $title.FontFamily = 'Microsoft YaHei UI'
+    $title.FontSize = 17
+    $title.FontWeight = 'SemiBold'
+    $title.Foreground = New-Brush $theme.text
+    [void]$sp.Children.Add($title)
+
+    $sub = New-Object System.Windows.Controls.TextBlock
+    $sub.Text = '压过阈值时胶囊描边转红、前面亮一个「!」；回落到阈值以下 5 个点才复位。网速填 0 表示不提醒。'
+    $sub.FontFamily = 'Microsoft YaHei UI'
+    $sub.FontSize = 11
+    $sub.Foreground = New-Brush $theme.muted
+    $sub.Margin = '0,6,0,14'
+    $sub.TextWrapping = 'Wrap'
+    [void]$sp.Children.Add($sub)
+
+    $mkRow = {
+        param([string]$Label, [string]$Unit, [int]$Value)
+        $g = New-Object System.Windows.Controls.Grid
+        $g.Margin = '0,0,0,8'
+        $c0 = New-Object System.Windows.Controls.ColumnDefinition; $c0.Width = '*'
+        $c1 = New-Object System.Windows.Controls.ColumnDefinition; $c1.Width = 'Auto'
+        $c2 = New-Object System.Windows.Controls.ColumnDefinition; $c2.Width = '64'
+        [void]$g.ColumnDefinitions.Add($c0)
+        [void]$g.ColumnDefinitions.Add($c1)
+        [void]$g.ColumnDefinitions.Add($c2)
+
+        $l = New-Object System.Windows.Controls.TextBlock
+        $l.Text = $Label
+        $l.FontFamily = 'Microsoft YaHei UI'
+        $l.FontSize = 12
+        $l.Foreground = New-Brush $theme.text
+        $l.VerticalAlignment = 'Center'
+        [void]$g.Children.Add($l)
+
+        $tb = New-Object System.Windows.Controls.TextBox
+        $tb.Text = [string]$Value
+        $tb.FontFamily = 'Consolas'
+        $tb.FontSize = 12
+        $tb.Width = 62
+        $tb.Height = 26
+        $tb.Padding = '6,3'
+        $tb.TextAlignment = 'Right'
+        $tb.Background = New-Brush $theme.input
+        $tb.Foreground = New-Brush $theme.text
+        $tb.BorderBrush = New-Brush $theme.border
+        $tb.BorderThickness = '1'
+        $tb.Tag = 'noDrag'
+        [System.Windows.Controls.Grid]::SetColumn($tb, 1)
+        [void]$g.Children.Add($tb)
+
+        $u = New-Object System.Windows.Controls.TextBlock
+        $u.Text = $Unit
+        $u.FontFamily = 'Microsoft YaHei UI'
+        $u.FontSize = 11
+        $u.Foreground = New-Brush $theme.muted
+        $u.VerticalAlignment = 'Center'
+        $u.Margin = '8,0,0,0'
+        [System.Windows.Controls.Grid]::SetColumn($u, 2)
+        [void]$g.Children.Add($u)
+
+        [void]$sp.Children.Add($g)
+        return $tb
+    }
+
+    $tbCpu  = & $mkRow 'CPU 占用' '%'     $script:warnCpu
+    $tbMem  = & $mkRow '内存占用' '%'     $script:warnMem
+    $tbTemp = & $mkRow 'CPU 温度' '℃'     $script:warnTemp
+    $tbNet  = & $mkRow '下行网速' 'KB/s'  ([int]$script:warnNetKB)
+
+    $foot = New-Object System.Windows.Controls.StackPanel
+    $foot.Orientation = 'Horizontal'
+    $foot.HorizontalAlignment = 'Right'
+    $foot.Margin = '0,10,0,0'
+    [void]$sp.Children.Add($foot)
+
+    $cancel = New-Object System.Windows.Controls.Border
+    $cancel.CornerRadius = '9'
+    $cancel.Padding = '16,7'
+    $cancel.Cursor = 'Hand'
+    $cancel.Tag = 'noDrag'
+    $ct = New-Object System.Windows.Controls.TextBlock
+    $ct.Text = '取消'
+    $ct.FontFamily = 'Microsoft YaHei UI'
+    $ct.FontSize = 12
+    $ct.Foreground = New-Brush $theme.muted
+    $cancel.Child = $ct
+    $cancel.Add_MouseLeftButtonUp({ $ww.Close() }.GetNewClosure())
+    [void]$foot.Children.Add($cancel)
+
+    $save = New-Object System.Windows.Controls.Border
+    $save.CornerRadius = '9'
+    $save.Padding = '18,7'
+    $save.Margin = '8,0,0,0'
+    $save.Background = New-Brush $theme.accent
+    $save.Cursor = 'Hand'
+    $save.Tag = 'noDrag'
+    $st = New-Object System.Windows.Controls.TextBlock
+    $st.Text = '保存并应用'
+    $st.FontFamily = 'Microsoft YaHei UI'
+    $st.FontSize = 12
+    $st.Foreground = New-Brush '#FFFFFF'
+    $save.Child = $st
+    $save.Add_MouseLeftButtonUp({
+        try {
+            $raw = [IO.File]::ReadAllText($cfgPath, [Text.Encoding]::UTF8) | ConvertFrom-Json
+            $wc = [ordered]@{
+                cpu         = [int]$tbCpu.Text
+                mem         = [int]$tbMem.Text
+                temp        = [int]$tbTemp.Text
+                netKB       = [int64]$tbNet.Text
+                cooldownSec = $script:warnCooldown
+            }
+            $raw | Add-Member -NotePropertyName warn -NotePropertyValue ([pscustomobject]$wc) -Force
+            [IO.File]::WriteAllText($cfgPath, ($raw | ConvertTo-Json -Depth 10), (New-Object Text.UTF8Encoding $false))
+            # 立刻生效，不必重启面板
+            $script:warnCpu   = [Math]::Max(50, [Math]::Min(100, [int]$wc.cpu))
+            $script:warnMem   = [Math]::Max(50, [Math]::Min(100, [int]$wc.mem))
+            $script:warnTemp  = [Math]::Max(40, [Math]::Min(110, [int]$wc.temp))
+            $script:warnNetKB = [int64]$wc.netKB
+            Write-Trace ('warn saved: ' + ($wc | ConvertTo-Json -Compress))
+        } catch {
+            Write-Trace ('warn save failed: ' + $_.Exception.Message)
+        }
+        $ww.Close()
+    }.GetNewClosure())
+    [void]$foot.Children.Add($save)
+
+    $card.Add_MouseLeftButtonDown({ param($s, $e) try { $ww.DragMove() } catch { } }.GetNewClosure())
+    $ww.Add_PreviewKeyDown({ param($s, $e) if ($e.Key -eq 'Escape') { $ww.Close(); $e.Handled = $true } }.GetNewClosure())
+
+    if ($env:TP_SHOT) {
+        $ww.Add_ContentRendered({
+            try {
+                $ww.UpdateLayout()
+                $pw = [int][math]::Round($ww.ActualWidth * 2)
+                $ph = [int][math]::Round($ww.ActualHeight * 2)
+                $rtb = New-Object System.Windows.Media.Imaging.RenderTargetBitmap($pw, $ph, 192, 192, [System.Windows.Media.PixelFormats]::Pbgra32)
+                $rtb.Render($ww)
+                $enc = New-Object System.Windows.Media.Imaging.PngBitmapEncoder
+                $enc.Frames.Add([System.Windows.Media.Imaging.BitmapFrame]::Create($rtb))
+                $fs = [IO.File]::Open($env:TP_SHOT, [IO.FileMode]::Create)
+                $enc.Save($fs); $fs.Close()
+                Write-Trace ('warnshot -> ' + $env:TP_SHOT)
+            } catch { Write-Trace ('warnshot error: ' + $_.Exception.Message) }
+        }.GetNewClosure())
+    }
+
+    [void]$ww.ShowDialog()
+}
+
+# ---------------------------------------------------------------- 流量历史
+# 这是 TrafficMonitor 里 history_traffic.dat 那一块。它按天攒、按周看，
+# 还能在线性/对数之间切——对数是为了让"某一天特别大"不把其余的天压成一条线。
+# 这里一样给两种比例，默认对数：校园网常有某天集中下大片的情况。
+function Show-TrafficWindow {
+    $tw = New-Object System.Windows.Window
+    $tw.WindowStyle = 'None'
+    $tw.AllowsTransparency = $true
+    $tw.Background = 'Transparent'
+    $tw.Width = 560
+    $tw.Height = 470
+    $tw.WindowStartupLocation = 'CenterScreen'
+    $tw.Topmost = $true
+    $tw.ShowInTaskbar = $false
+
+    $card = New-Object System.Windows.Controls.Border
+    $card.CornerRadius = '16'
+    $card.Background = New-Brush $theme.background
+    $card.BorderBrush = New-Brush $theme.border
+    $card.BorderThickness = '1'
+    $card.Padding = '24,20,24,18'
+    $tw.Content = $card
+
+    $sp = New-Object System.Windows.Controls.StackPanel
+    $card.Child = $sp
+
+    $title = New-Object System.Windows.Controls.TextBlock
+    $title.Text = '流量历史'
+    $title.FontFamily = 'Microsoft YaHei UI'
+    $title.FontSize = 17
+    $title.FontWeight = 'SemiBold'
+    $title.Foreground = New-Brush $theme.text
+    [void]$sp.Children.Add($title)
+
+    $sub = New-Object System.Windows.Controls.TextBlock
+    $sub.Text = '按天记账，存在 traffic.json。只统计面板开着、并且「实时网速」开着的那段时间——没采到的流量不估算。'
+    $sub.FontFamily = 'Microsoft YaHei UI'
+    $sub.FontSize = 11
+    $sub.Foreground = New-Brush $theme.muted
+    $sub.Margin = '0,6,0,14'
+    $sub.TextWrapping = 'Wrap'
+    [void]$sp.Children.Add($sub)
+
+    if ($null -eq $script:traffic) { $script:traffic = Read-Traffic }
+
+    # ---- 三个合计 ----
+    $sumCard = New-Object System.Windows.Controls.Border
+    $sumCard.CornerRadius = '10'
+    $sumCard.Background = New-Brush $theme.card
+    $sumCard.BorderBrush = New-Brush $theme.border
+    $sumCard.BorderThickness = '1'
+    $sumCard.Padding = '14,10,14,11'
+    $sumCard.Margin = '0,0,0,12'
+    $sumSp = New-Object System.Windows.Controls.StackPanel
+    $sumCard.Child = $sumSp
+    [void]$sp.Children.Add($sumCard)
+
+    $mkSum = {
+        param([string]$Name)
+        $g = New-Object System.Windows.Controls.Grid
+        $g.Margin = '0,2,0,2'
+        $c0 = New-Object System.Windows.Controls.ColumnDefinition; $c0.Width = '90'
+        $c1 = New-Object System.Windows.Controls.ColumnDefinition; $c1.Width = '*'
+        $c2 = New-Object System.Windows.Controls.ColumnDefinition; $c2.Width = 'Auto'
+        [void]$g.ColumnDefinitions.Add($c0)
+        [void]$g.ColumnDefinitions.Add($c1)
+        [void]$g.ColumnDefinitions.Add($c2)
+        $n = New-Object System.Windows.Controls.TextBlock
+        $n.Text = $Name
+        $n.FontFamily = 'Microsoft YaHei UI'
+        $n.FontSize = 11.5
+        $n.Foreground = New-Brush $theme.muted
+        [System.Windows.Controls.Grid]::SetColumn($n, 0)
+        [void]$g.Children.Add($n)
+        $v = New-Object System.Windows.Controls.TextBlock
+        $v.FontFamily = 'Consolas'
+        $v.FontSize = 13
+        $v.Foreground = New-Brush $theme.text
+        $v.HorizontalAlignment = 'Right'
+        [System.Windows.Controls.Grid]::SetColumn($v, 2)
+        [void]$g.Children.Add($v)
+        [void]$sumSp.Children.Add($g)
+        return $v
+    }
+
+    $vToday = & $mkSum '今日'
+    $vWeek  = & $mkSum '本周'
+    $vAll   = & $mkSum '总计'
+
+    # ---- 14 天柱状图 ----
+    $chartCard = New-Object System.Windows.Controls.Border
+    $chartCard.CornerRadius = '10'
+    $chartCard.Background = New-Brush $theme.card
+    $chartCard.BorderBrush = New-Brush $theme.border
+    $chartCard.BorderThickness = '1'
+    $chartCard.Padding = '12,10,12,8'
+    $chartCard.Margin = '0,0,0,12'
+    $chartBody = New-Object System.Windows.Controls.StackPanel
+    $chartCard.Child = $chartBody
+    [void]$sp.Children.Add($chartCard)
+
+    $chartHead = New-Object System.Windows.Controls.Grid
+    $h0 = New-Object System.Windows.Controls.ColumnDefinition; $h0.Width = 'Auto'
+    $h1 = New-Object System.Windows.Controls.ColumnDefinition; $h1.Width = '*'
+    $h2 = New-Object System.Windows.Controls.ColumnDefinition; $h2.Width = 'Auto'
+    [void]$chartHead.ColumnDefinitions.Add($h0)
+    [void]$chartHead.ColumnDefinitions.Add($h1)
+    [void]$chartHead.ColumnDefinitions.Add($h2)
+
+    $legend = New-Object System.Windows.Controls.TextBlock
+    $legend.Text = '最近 14 天'
+    $legend.FontFamily = 'Microsoft YaHei UI'
+    $legend.FontSize = 11
+    $legend.Foreground = New-Brush $theme.muted
+    [System.Windows.Controls.Grid]::SetColumn($legend, 0)
+    [void]$chartHead.Children.Add($legend)
+
+    $scaleBox = New-Object System.Windows.Controls.StackPanel
+    $scaleBox.Orientation = 'Horizontal'
+    $scaleBox.HorizontalAlignment = 'Right'
+    [System.Windows.Controls.Grid]::SetColumn($scaleBox, 2)
+    [void]$chartHead.Children.Add($scaleBox)
+
+    $mkScale = {
+        param([string]$Text, [bool]$On)
+        $b = New-Object System.Windows.Controls.Border
+        $b.CornerRadius = '7'
+        $b.Padding = '9,3'
+        $b.Margin = '6,0,0,0'
+        $b.Cursor = 'Hand'
+        $b.Tag = 'noDrag'
+        $b.Background = New-Brush ($(if ($On) { $theme.accent } else { '#00FFFFFF' }))
+        $t = New-Object System.Windows.Controls.TextBlock
+        $t.Text = $Text
+        $t.FontFamily = 'Microsoft YaHei UI'
+        $t.FontSize = 10.5
+        $t.Foreground = New-Brush ($(if ($On) { '#FFFFFF' } else { $theme.faint }))
+        $b.Child = $t
+        return $b
+    }
+
+    $btnLog = & $mkScale '对数' ([bool]$env:TP_TLOG)
+    $btnLin = & $mkScale '线性' (-not [bool]$env:TP_TLOG)
+    [void]$scaleBox.Children.Add($btnLog)
+    [void]$scaleBox.Children.Add($btnLin)
+    [void]$chartBody.Children.Add($chartHead)
+
+    # 画布：14 列，每列两根柱 + 一个日期
+    $chart = New-Object System.Windows.Controls.Grid
+    $chart.Height = 150
+    $chart.Margin = '0,8,0,0'
+    $cols = New-Object System.Collections.ArrayList
+    for ($i = 0; $i -lt 14; $i++) {
+        $cd = New-Object System.Windows.Controls.ColumnDefinition
+        $cd.Width = '*'
+        [void]$chart.ColumnDefinitions.Add($cd)
+        [void]$cols.Add($cd)
+    }
+    [void]$chartBody.Children.Add($chart)
+
+    $emptyHint = New-Object System.Windows.Controls.TextBlock
+    $emptyHint.FontFamily = 'Microsoft YaHei UI'
+    $emptyHint.FontSize = 11
+    $emptyHint.Foreground = New-Brush $theme.faint
+    $emptyHint.Margin = '0,6,0,0'
+    $emptyHint.Text = ''
+    [void]$chartBody.Children.Add($emptyHint)
+
+    # 画一版。$log = $true 用对数压缩量级差
+    $render = {
+        param([bool]$log)
+        $chart.Children.Clear()
+        $days = @()
+        for ($i = 13; $i -ge 0; $i--) {
+            $d = (Get-Date).Date.AddDays(-$i)
+            $k = $d.ToString('yyyy-MM-dd')
+            $din = [int64]0; $dout = [int64]0
+            if ($script:traffic.days.Contains($k)) {
+                $din = [int64]$script:traffic.days[$k].i
+                $dout = [int64]$script:traffic.days[$k].o
+            }
+            $days += [pscustomobject]@{ Date = $d; In = $din; Out = $dout }
+        }
+
+        $maxIn = 0; $maxOut = 0
+        foreach ($d in $days) {
+            if ($d.In -gt $maxIn) { $maxIn = $d.In }
+            if ($d.Out -gt $maxOut) { $maxOut = $d.Out }
+        }
+        $max = [Math]::Max($maxIn, $maxOut)
+        $H = 122.0
+
+        if ($max -le 0) {
+            $emptyHint.Text = '还没有数据。开一会儿「实时网速」就会开始记账。'
+            return
+        } else {
+            $emptyHint.Text = ('峰值 {0}（下行）  ·  纵轴{1}' -f (Format-Vol $maxIn), $(if ($log) { '按对数压缩，看趋势' } else { '按真实比例' }))
+        }
+
+        # 对数纵轴要以"当天最小的那个有量的值"为底，不能以 1 字节为底：
+        # 以 1 为底时 0.1GB 和 42GB 会被压成 67% 和 100%，柱子全都贴顶，
+        # 切换按钮就等于白给。以最小值为底、最大值为顶，量级差才看得出来。
+        $logMin = 0; $logMax = 0
+        if ($log) {
+            $minPos = [int64]::MaxValue
+            foreach ($d in $days) {
+                if ($d.In -ge 1MB -and $d.In -lt $minPos) { $minPos = $d.In }
+                if ($d.Out -ge 1MB -and $d.Out -lt $minPos) { $minPos = $d.Out }
+            }
+            if ($minPos -eq [int64]::MaxValue) { $minPos = 1MB }
+            $logMin = [Math]::Log10([double]$minPos)
+            $logMax = [Math]::Log10([Math]::Max([double]$max, [double]$minPos * 1.0001))
+        }
+
+        $idx = 0
+        foreach ($d in $days) {
+            $cell = New-Object System.Windows.Controls.Grid
+            $cell.Margin = '3,0,3,0'
+            [System.Windows.Controls.Grid]::SetColumn($cell, $idx)
+            [void]$chart.Children.Add($cell)
+
+            $rowBar = New-Object System.Windows.Controls.RowDefinition
+            $rowBar.Height = '*'
+            $rowLbl = New-Object System.Windows.Controls.RowDefinition
+            $rowLbl.Height = '26'
+            [void]$cell.RowDefinitions.Add($rowBar)
+            [void]$cell.RowDefinitions.Add($rowLbl)
+
+            $barGrid = New-Object System.Windows.Controls.Grid
+            $barGrid.VerticalAlignment = 'Bottom'
+            [System.Windows.Controls.Grid]::SetRow($barGrid, 0)
+            [void]$cell.Children.Add($barGrid)
+            $bc0 = New-Object System.Windows.Controls.ColumnDefinition; $bc0.Width = '*'
+            $bc1 = New-Object System.Windows.Controls.ColumnDefinition; $bc1.Width = '*'
+            [void]$barGrid.ColumnDefinitions.Add($bc0)
+            [void]$barGrid.ColumnDefinitions.Add($bc1)
+
+            $hi = if ($log) {
+                if ($d.In -lt 1) { 0 } else {
+                    $r = ([Math]::Log10([double]$d.In) - $logMin) / [Math]::Max(0.0001, ($logMax - $logMin))
+                    $H * [Math]::Max(0.0, [Math]::Min(1.0, $r))
+                }
+            } else { $H * ($d.In / $max) }
+            $ho = if ($log) {
+                if ($d.Out -lt 1) { 0 } else {
+                    $r = ([Math]::Log10([double]$d.Out) - $logMin) / [Math]::Max(0.0001, ($logMax - $logMin))
+                    $H * [Math]::Max(0.0, [Math]::Min(1.0, $r))
+                }
+            } else { $H * ($d.Out / $max) }
+            if ($d.In -gt 0 -and $hi -lt 2) { $hi = 2 }
+            if ($d.Out -gt 0 -and $ho -lt 2) { $ho = 2 }
+
+            $bIn = New-Object System.Windows.Controls.Border
+            $bIn.Width = 7
+            $bIn.Height = [Math]::Max(0.0, $hi)
+            $bIn.CornerRadius = '2,2,0,0'
+            $bIn.HorizontalAlignment = 'Right'
+            $bIn.VerticalAlignment = 'Bottom'
+            $bIn.Margin = '0,0,1,0'
+            $bIn.Background = New-Brush '#2FD4A0'
+            $bIn.ToolTip = ('{0}  下行 {1}  ·  上行 {2}' -f $d.Date.ToString('MM-dd'), (Format-Vol $d.In), (Format-Vol $d.Out))
+            [System.Windows.Controls.Grid]::SetColumn($bIn, 0)
+            [void]$barGrid.Children.Add($bIn)
+
+            $bOut = New-Object System.Windows.Controls.Border
+            $bOut.Width = 7
+            $bOut.Height = [Math]::Max(0.0, $ho)
+            $bOut.CornerRadius = '2,2,0,0'
+            $bOut.HorizontalAlignment = 'Left'
+            $bOut.VerticalAlignment = 'Bottom'
+            $bOut.Margin = '1,0,0,0'
+            $bOut.Background = New-Brush '#4C8DFF'
+            [System.Windows.Controls.Grid]::SetColumn($bOut, 1)
+            [void]$barGrid.Children.Add($bOut)
+
+            $lbl = New-Object System.Windows.Controls.TextBlock
+            $lbl.Text = $d.Date.ToString('dd')
+            $lbl.FontFamily = 'Consolas'
+            $lbl.FontSize = 9.5
+            $lbl.HorizontalAlignment = 'Center'
+            $lbl.VerticalAlignment = 'Bottom'
+            # 今天单独标出来，不然 14 个数字分不清哪个是当前
+            $lbl.Foreground = New-Brush $(if ($d.Date -eq (Get-Date).Date) { $theme.accent } else { $theme.faint })
+            [System.Windows.Controls.Grid]::SetRow($lbl, 1)
+            [void]$cell.Children.Add($lbl)
+
+            $idx++
+        }
+    }
+
+    $setScale = {
+        param([bool]$log)
+        $btnLog.Background = New-Brush $(if ($log) { $theme.accent } else { '#00FFFFFF' })
+        $btnLog.Child.Foreground = New-Brush $(if ($log) { '#FFFFFF' } else { $theme.faint })
+        $btnLin.Background = New-Brush $(if ($log) { '#00FFFFFF' } else { $theme.accent })
+        $btnLin.Child.Foreground = New-Brush $(if ($log) { $theme.faint } else { '#FFFFFF' })
+        & $render $log
+    }
+
+    $script:trafficLog = [bool]$env:TP_TLOG
+    $btnLog.Add_MouseLeftButtonUp(({ & $setScale $true }).GetNewClosure())
+    $btnLin.Add_MouseLeftButtonUp(({ & $setScale $false }).GetNewClosure())
+
+    # ---- 合计 ---- 
+    $fillSums = {
+        $ti = Get-TrafficFrom (Get-Date).Date
+        $wi = Get-TrafficFrom (Get-WeekStart)
+        $vToday.Text = ('↓ {0}   ↑ {1}' -f (Format-Vol ([double]$ti[0])), (Format-Vol ([double]$ti[1])))
+        $vWeek.Text  = ('↓ {0}   ↑ {1}' -f (Format-Vol ([double]$wi[0])), (Format-Vol ([double]$wi[1])))
+        $vAll.Text   = ('↓ {0}   ↑ {1}' -f (Format-Vol ([double]$script:traffic.totalIn)), (Format-Vol ([double]$script:traffic.totalOut)))
+    }
+    & $fillSums
+    & $setScale $script:trafficLog
+
+    $foot = New-Object System.Windows.Controls.TextBlock
+    $foot.FontFamily = 'Microsoft YaHei UI'
+    $foot.FontSize = 10.5
+    $foot.Foreground = New-Brush $theme.faint
+    $foot.TextWrapping = 'Wrap'
+    $foot.Margin = '0,2,0,0'
+    $foot.Text = ('账本共 {0} 天，最多留 120 天。绿柱下行、蓝柱上行。' -f $script:traffic.days.Count)
+    [void]$sp.Children.Add($foot)
+
+    $card.Add_MouseLeftButtonDown({
+        param($s, $e)
+        $node = $e.OriginalSource
+        while ($node -and $node -ne $card) {
+            if ("$($node.Tag)" -eq 'noDrag') { return }
+            $node = [System.Windows.Media.VisualTreeHelper]::GetParent($node)
+        }
+        try { $tw.DragMove() } catch { }
+    })
+    $tw.Add_PreviewKeyDown({ param($s, $e) if ($e.Key -eq 'Escape') { $tw.Close(); $e.Handled = $true } })
+
+    $tw.Add_ContentRendered({
+        try { $tw.Activate() | Out-Null; $tw.Focus() | Out-Null } catch { }
+        Write-Trace ('trafficwin shown {0}x{1}' -f $tw.ActualWidth, $tw.ActualHeight)
+        if ($env:TP_SHOT) {
+            try {
+                $tw.UpdateLayout()
+                $pw = [int][math]::Round($tw.ActualWidth * 2)
+                $ph = [int][math]::Round($tw.ActualHeight * 2)
+                $rtb = [System.Windows.Media.Imaging.RenderTargetBitmap]::new($pw, $ph, 192, 192, [System.Windows.Media.PixelFormats]::Pbgra32)
+                $rtb.Render($tw)
+                $enc = [System.Windows.Media.Imaging.PngBitmapEncoder]::new()
+                $enc.Frames.Add([System.Windows.Media.Imaging.BitmapFrame]::Create($rtb))
+                $fs = [System.IO.File]::Open($env:TP_SHOT, [System.IO.FileMode]::Create)
+                $enc.Save($fs)
+                $fs.Close()
+                Write-Trace ('trafficshot -> {0}' -f $env:TP_SHOT)
+            } catch { Write-Trace ('trafficshot failed: ' + $_.Exception.Message) }
+            $tw.Close()
+        }
+    })
+
+    [void]$tw.ShowDialog()
 }
 
 # ---------------------------------------------------------------- 系统切换
@@ -4074,6 +4785,11 @@ $script:cpuReady  = $false
 $brushStatOk   = New-Brush $theme.muted
 $brushStatHot  = New-Brush $theme.danger
 $brushNet      = New-Brush $theme.faint
+# 胶囊描边的常态色，告警熄灭时要还原回它
+$brushIslandBd = New-Brush $theme.border
+# 告警态：底色带一点红。只靠 1px 描边在深色桌面上太弱，扫一眼看不出来
+$brushIslandBg = New-Brush $theme.background
+$brushIslandBgAlert = New-Brush '#2A1419'
 
 # 网速只占 3-5 个字符：K 档给到整数就够，否则每秒跳动会把胶囊宽度带得一抖一抖
 function Format-Speed([double]$kb) {
@@ -4139,6 +4855,28 @@ function Invoke-Boost {
     return $true
 }
 
+function Test-Warn([string]$key, [double]$value, [double]$limit) {
+    # 滞回：上穿阈值点亮，下穿「阈值减 5」才熄灭，免得在阈值那一条线上下反复闪
+    if ($limit -le 0) { return }
+    if ($value -le 0) { return }   # 取不到数（-- 时传 0）时不当成低于阈值去复位
+    $hot = [bool]$script:warnHot[$key]
+    if ($value -ge $limit) {
+        if (-not $hot) {
+            $last = $script:warnAt[$key]
+            if ($null -eq $last -or ((Get-Date) - $last).TotalSeconds -ge $script:warnCooldown) {
+                $script:warnHot[$key] = $true
+                $script:warnAt[$key]  = Get-Date
+                Write-Trace ('warn: {0} hit {1:0.#} >= {2}' -f $key, $value, $limit)
+            }
+        }
+    } elseif ($value -lt ($limit - 5)) {
+        if ($hot) {
+            $script:warnHot[$key] = $false
+            Write-Trace ('warn: {0} cleared at {1:0.#}' -f $key, $value)
+        }
+    }
+}
+
 function Update-Stat {
     # 显示是三段可选的东西：CPU/内存一段、网速一段、温度一段。加速又独立于显示之外，
     # 所以任一项开着都得进这个函数，不能只在 monitor 开着时才跑。
@@ -4160,7 +4898,15 @@ function Update-Stat {
 
     $c = Get-CpuPercent
     $m = Get-MemPercent
-    if ($script:featNet -and $script:nativeOk) { try { [TP2.Net]::Sample() } catch { } }
+    if ($script:featNet -and $script:nativeOk) {
+        try {
+            [TP2.Net]::Sample()
+            # 采样和入账绑在一起：不显示网速时压根没采样，也就没有可入账的增量
+            $di = [int64]0; $doo = [int64]0
+            [TP2.Net]::TakeDelta([ref]$di, [ref]$doo)
+            Add-Traffic $di $doo
+        } catch { }
+    }
     # 温度/频率/磁盘一次采完：三个都是常驻 PerformanceCounter，合计不到 1ms
     if ($script:nativeOk) { try { [TP2.Perf]::Sample() } catch { } }
 
@@ -4173,12 +4919,40 @@ function Update-Stat {
         }
     }
 
+    # ---- 阈值提醒 ----
+    # 采到的数一落地就判，跟显示开关无关：胶囊上不显示温度，温度超了也照样要提醒
+    Test-Warn 'cpu' ([double]$c) ([double]$script:warnCpu)
+    Test-Warn 'mem' ([double]$m) ([double]$script:warnMem)
+    if ($script:nativeOk) {
+        try { Test-Warn 'temp' ([double][TP2.Perf]::TempC) ([double]$script:warnTemp) } catch { }
+        if ($script:warnNetKB -gt 0) {
+            try { Test-Warn 'net' ([double][TP2.Net]::KBIn) ([double]$script:warnNetKB) } catch { }
+        }
+    }
+
     if (-not $showStat) {
         $islandStat.Visibility = 'Collapsed'
         return
     }
 
     $islandStat.Visibility = 'Visible'
+
+    # 告警外观：任一指标在告警态，胶囊描边转红、前面亮一个感叹号
+    $hotKeys = @($script:warnHot.Keys | Where-Object { $script:warnHot[$_] })
+    $isHot = $hotKeys.Count -gt 0
+    if ($isHot) {
+        $island.BorderBrush = $brushStatHot
+        $island.BorderThickness = [System.Windows.Thickness]::new(1.5)
+        $island.Background = $brushIslandBgAlert
+        $statWarn.Foreground = $brushStatHot
+        $statWarn.Visibility = 'Visible'
+        $statWarn.ToolTip = ('超出阈值：' + ($hotKeys -join '、'))
+    } else {
+        $island.BorderBrush = $brushIslandBd
+        $island.BorderThickness = [System.Windows.Thickness]::new(1)
+        $island.Background = $brushIslandBg
+        $statWarn.Visibility = 'Collapsed'
+    }
 
     # ---- 左半：CPU / 内存 ----
     $mv = if ($script:featMonitor) { 'Visible' } else { 'Collapsed' }
@@ -4377,6 +5151,8 @@ function Register-Hotkey {
 
 # 位置不再随窗口变化（灵动岛固定贴屏幕顶部居中），关窗时没必要再回写 left/top
 $win.Add_Closed({
+    # 退出前把还没落盘的流量账写掉：最多丢最后 30 秒，不留一整天
+    try { Save-Traffic } catch { }
     Write-Trace 'closed'
 })
 
@@ -4419,6 +5195,18 @@ $win.Add_ContentRendered({
     if ($env:TP_SHOWFEAT) {
         $win.Dispatcher.BeginInvoke([Action]{
             try { Show-FeatureWindow } catch { Write-Trace ('featwin error: ' + $_.Exception.Message) }
+        }, [System.Windows.Threading.DispatcherPriority]::Background) | Out-Null
+    }
+    # 调试用：设 TP_SHOWWARN=1 启动时直接弹阈值窗，配合 TP_SHOT 出图核对
+    if ($env:TP_SHOWWARN) {
+        $win.Dispatcher.BeginInvoke([Action]{
+            try { Show-WarnWindow } catch { Write-Trace ('warnwin error: ' + $_.Exception.Message) }
+        }, [System.Windows.Threading.DispatcherPriority]::Background) | Out-Null
+    }
+    # 调试用：设 TP_SHOWTRAFFIC=1 启动时直接弹流量历史窗，配合 TP_SHOT 出图核对
+    if ($env:TP_SHOWTRAFFIC) {
+        $win.Dispatcher.BeginInvoke([Action]{
+            try { Show-TrafficWindow } catch { Write-Trace ('trafficwin error: ' + $_.Exception.Message) }
         }, [System.Windows.Threading.DispatcherPriority]::Background) | Out-Null
     }
     # 调试用：设 TP_SHOWSYS=1 启动时直接弹出系统状态窗，配合 TP_SHOT 出图核对

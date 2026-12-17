@@ -34,3 +34,6 @@ dist/wallpapers/
 .cs*.txt
 .syn.txt
 shot-*.png
+
+# 截图用的假数据沙箱：里面有伪造的 traffic.json 和运行日志
+.testhome/

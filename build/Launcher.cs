@@ -15,8 +15,8 @@ using System.Windows.Forms;
 [assembly: AssemblyDescription("零常驻的磁贴式工具启动器")]
 [assembly: AssemblyCompany("MedianiGray")]
 [assembly: AssemblyCopyright("MIT (c) 2026 MedianiGray")]
-[assembly: AssemblyVersion("1.10.0.0")]
-[assembly: AssemblyFileVersion("1.10.0.0")]
+[assembly: AssemblyVersion("1.11.0.0")]
+[assembly: AssemblyFileVersion("1.11.0.0")]
 
 internal static class Launcher
 {

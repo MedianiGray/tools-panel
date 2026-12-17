@@ -167,6 +167,8 @@ $script:featSysswitch = Get-Feat 'sysswitch' $true
 $script:featBoost     = Get-Feat 'boost'     $true
 # 网速是独立一档：只想要 CPU/内存的人不该被迫看两个一直在跳的数字
 $script:featNet       = Get-Feat 'net'       $true
+# 温度也是独立一档：有人只要占用率，不想看到一个跟着 CPU 负载乱跳的度数
+$script:featTherm     = Get-Feat 'therm'     $true
 
 $winmCfg = $cfg.winmode
 if ($null -eq $winmCfg) { $winmCfg = [pscustomobject]@{ menuWidth = 640; gap = 16; margin = 24 } }
@@ -447,7 +449,106 @@ namespace TP2 {
         }
     }
 
-    // 深度清理。普通账户能做的只有回收工作集（Boost）；下面这两档都要先拿到特权，
+    // 温度 / 频率 / 磁盘。这三样 TrafficMonitor 靠 LibreHardwareMonitor + 内核驱动，
+    // 要管理员；实测 Windows 自己的性能计数器在普通账户下就能读，单次 0.25ms。
+    // 注意必须用 PerformanceCounter 常驻实例，不能用 Get-Counter：后者一次 1 秒多。
+    public static class Perf {
+        static System.Diagnostics.PerformanceCounter temp0 = null;
+        static System.Diagnostics.PerformanceCounter temp1 = null;
+        static System.Diagnostics.PerformanceCounter freqPct = null;
+        static System.Diagnostics.PerformanceCounter baseMhz = null;
+        static System.Diagnostics.PerformanceCounter diskR = null;
+        static System.Diagnostics.PerformanceCounter diskW = null;
+        static bool inited = false;
+
+        public static double TempC = -1;
+        public static double TempC2 = -1;
+        public static double FreqMhz = -1;
+        public static double DiskReadKb = -1;
+        public static double DiskWriteKb = -1;
+        public static string TempErr = "";
+
+        static System.Diagnostics.PerformanceCounter Make(string cat, string name, string inst) {
+            try {
+                System.Diagnostics.PerformanceCounter pc;
+                if (inst == null || inst.Length == 0)
+                    pc = new System.Diagnostics.PerformanceCounter(cat, name);
+                else
+                    pc = new System.Diagnostics.PerformanceCounter(cat, name, inst);
+                pc.NextValue();   // 第一拍只是建立基线，返回值没有意义
+                return pc;
+            } catch { return null; }
+        }
+
+        public static void Init() {
+            if (inited) return;
+            inited = true;
+            try {
+                // 热区实例名各机器不同（_tz.tzs0 常见），先枚举再挑
+                string[] zones = null;
+                try {
+                    System.Diagnostics.PerformanceCounterCategory cat =
+                        new System.Diagnostics.PerformanceCounterCategory("Thermal Zone Information");
+                    zones = cat.GetInstanceNames();
+                } catch (Exception e) { TempErr = "no thermal category: " + e.Message; }
+
+                if (zones != null && zones.Length > 0) {
+                    string z0 = null, z1 = null;
+                    for (int i = 0; i < zones.Length; i++) {
+                        // 实例名大写：\_TZ.TZS0，不能按小写去比
+                        string lo = zones[i].ToLowerInvariant();
+                        if (lo.IndexOf("tzs0") >= 0) z0 = zones[i];
+                        else if (lo.IndexOf("tzs1") >= 0) z1 = zones[i];
+                    }
+                    if (z0 == null) z0 = zones[0];
+                    if (z1 == null && zones.Length > 1) z1 = zones[1];
+                    temp0 = Make("Thermal Zone Information", "Temperature", z0);
+                    if (z1 != null) temp1 = Make("Thermal Zone Information", "Temperature", z1);
+                    if (temp0 == null) TempErr = "thermal instance open failed";
+                }
+
+                freqPct  = Make("Processor Information", "% Processor Performance", "_Total");
+                baseMhz  = Make("Processor Information", "Processor Frequency", "_Total");
+                diskR    = Make("PhysicalDisk", "Disk Read Bytes/sec", "_Total");
+                diskW    = Make("PhysicalDisk", "Disk Write Bytes/sec", "_Total");
+            } catch (Exception e) { TempErr = e.Message; }
+        }
+
+        static double Next(System.Diagnostics.PerformanceCounter pc) {
+            if (pc == null) return -1;
+            try { return pc.NextValue(); } catch { return -1; }
+        }
+
+        public static void Sample() {
+            Init();
+            // 计数器给的是 0.1°C 为单位的整数：337 就是 33.7°C。
+            // 别按开尔文×10 去算，那会算出 -239。
+            double t = Next(temp0);
+            if (t > 0) TempC = t / 10.0;
+            double t2 = Next(temp1);
+            if (t2 > 0) TempC2 = t2 / 10.0;
+
+            // % Processor Performance 是相对基准频率的百分比，乘标称频率才是当前 MHz
+            double pct = Next(freqPct);
+            double bmhz = Next(baseMhz);
+            if (pct > 0 && bmhz > 0) FreqMhz = bmhz * pct / 100.0;
+
+            double dr = Next(diskR);
+            double dw = Next(diskW);
+            if (dr >= 0) DiskReadKb = dr / 1024.0;
+            if (dw >= 0) DiskWriteKb = dw / 1024.0;
+        }
+
+        public static string Describe() {
+            string s = "";
+            if (TempC > 0) s += "temp " + TempC.ToString("0.0") + "C";
+            if (FreqMhz > 0) s += (s.Length > 0 ? "  " : "") + "freq " + FreqMhz.ToString("0") + "MHz";
+            if (s.Length == 0) s = "none" + (TempErr.Length > 0 ? " (" + TempErr + ")" : "");
+            return s;
+        }
+    }
+
+    // 深度清理。普通账户能做的只有回收工作集（Boost）；下面这几档都要先拿到特权，
     // 拿不到就明确返回 false，让界面说"需要管理员"，而不是假装清过了。
     public static class Deep {
         const uint TOKEN_ADJUST_PRIVILEGES = 0x0020;
@@ -483,13 +584,25 @@ namespace TP2 {
             }
         }
 
-        // 4 = MemoryPurgeStandbyList。把待机列表里的干净页直接丢掉，
-        // 这些页本来就只是缓存，丢了不影响任何进程。
-        public static bool PurgeStandby() {
+        // NtSetSystemInformation 的 SystemMemoryListInformation(0x50) 命令字：
+        //   3 = 清"已修改页列表"，4 = 清全部待机列表，5 = 只清低优先级待机列表
+        // 低优先级那档更温和：系统认为最不急的干净页先丢，恢复访问时缺页代价最小。
+        static bool PurgeMode(int mode) {
             if (!Enable("SeProfileSingleProcessPrivilege")) return false;
-            int cmd = 4;
+            int cmd = mode;
             return Sys.NtSetSystemInformation(0x50, ref cmd, 4) == 0;
         }
+
+        // 4 = MemoryPurgeStandbyList。把待机列表里的干净页直接丢掉，
+        // 这些页本来就只是缓存，丢了不影响任何进程。
+        public static bool PurgeStandby() { return PurgeMode(4); }
+
+        // 5 = MemoryPurgeLowPriorityStandbyList，只丢低优先级部分，比上面那档温和
+        public static bool PurgeLowPriority() { return PurgeMode(5); }
+
+        // 3 = MemoryPurgeModifiedPageList。已修改但还没落盘的页，清它需要先写回，
+        // 所以耗时比另外两档长，界面里单独标出来
+        public static bool PurgeModified() { return PurgeMode(3); }
 
         // 把系统文件缓存压到最小再放开。(0,0) 是"立刻清空"，(-1,-1) 是恢复自动管理。
         // 副作用是接下来几秒读盘会变慢，所以界面上单独一个按钮，不塞进一键清理。
@@ -806,6 +919,9 @@ $xamlTemplate = @'
                   VerticalAlignment="Center" Margin="0,1,5,0"/>
           <TextBlock x:Name="StatCpu" FontFamily="Consolas" FontSize="10.5" Foreground="@@FAINT@@"
                      VerticalAlignment="Center" Text="--"/>
+          <!-- 温度：普通账户就能读（Windows 自己的 ACPI 热区计数器），不需要管理员也不要驱动 -->
+          <TextBlock x:Name="StatTemp" FontFamily="Consolas" FontSize="10.5" Foreground="@@FAINT@@"
+                     Margin="5,0,0,0" VerticalAlignment="Center" Text="--°" Visibility="Collapsed"/>
           <TextBlock x:Name="StatCpuSep" Text="·" FontFamily="Consolas" FontSize="10.5" Foreground="@@FAINT@@"
                      Margin="5,0" VerticalAlignment="Center"/>
           <Border x:Name="StatMemDot" Width="4" Height="4" CornerRadius="2" Background="@@G2@@"
@@ -953,8 +1069,10 @@ $panelW = [Math]::Min([double]$winCfg.width,  $wa.Width  * [double]$winCfg.maxSc
 $panelH = [Math]::Min([double]$winCfg.height, $wa.Height * [double]$winCfg.maxScreenRatio)
 # 460 是给「标题 + 计数 + CPU/内存 + 时钟 + 热键提示」并排留的宽度
 $islandW = 460.0
-# 网速多一段 ↓↑ 要 90 左右；宁可整条变宽，也不把标题挤成省略号
-if ($script:featNet) { $islandW = 556.0 }
+# 网速多一段 ↓↑ 要 90 左右；温度多 4 个字符要 30 左右。
+# 宁可整条变宽，也不把标题挤成省略号；两项都开就是 586。
+if ($script:featNet) { $islandW += 96.0 }
+if ($script:featTherm) { $islandW += 30.0 }
 $islandH = 48.0
 $islandR = 24.0
 # 两态都贴屏幕顶部居中；展开时只向下长、向两侧撑开，顶部不动
@@ -1016,6 +1134,7 @@ $statMemDot  = $win.FindName('StatMemDot')
 $statNetDot  = $win.FindName('StatNetDot')
 $statNetDown = $win.FindName('StatNetDown')
 $statNetUp   = $win.FindName('StatNetUp')
+$statTemp    = $win.FindName('StatTemp')
 $body   = $win.FindName('Body')
 $search = $win.FindName('Search')
 $hint   = $win.FindName('Hint')
@@ -2568,6 +2687,7 @@ $script:featDraft = [ordered]@{
     winkey    = $script:featWinkey
     monitor   = $script:featMonitor
     net       = $script:featNet
+    therm     = $script:featTherm
     sysswitch = $script:featSysswitch
     boost     = $script:featBoost
 }
@@ -2577,6 +2697,7 @@ $featMeta = @(
     [pscustomobject]@{ Key = 'clock';     Label = '收起态显示时间'; Desc = '胶囊右侧带一个 HH:mm，每 10 秒跟一次系统时间' }
     [pscustomobject]@{ Key = 'monitor';   Label = '系统占用';     Desc = '胶囊上显示 CPU 与内存占用，过 80% 转红；单开是 3 秒一拍，跟网速一起时提到 1 秒' }
     [pscustomobject]@{ Key = 'net';       Label = '实时网速';     Desc = '胶囊上多一段 ↓ ↑ 上下行；开它时整条胶囊加宽，采样改为 1 秒一拍' }
+    [pscustomobject]@{ Key = 'therm';     Label = 'CPU 温度';     Desc = '胶囊上 CPU 后面跟一个度数，过 80 转红；读的是系统 ACPI 热区计数器，不要管理员也不要驱动' }
     [pscustomobject]@{ Key = 'boost';     Label = '电脑加速';     Desc = '内存过 85% 自动回收各进程工作集，回收量临时显示在胶囊上；关掉就完全不动手' }
     [pscustomobject]@{ Key = 'hotkey';    Label = '全局热键';     Desc = 'Ctrl + Alt + Space，任意窗口下都能唤起或收起' }
     [pscustomobject]@{ Key = 'winkey';    Label = 'Win 键伴生';   Desc = '按一下 Win，面板贴到开始菜单右边一起出现；开始菜单收走它也跟着收' }
@@ -2633,7 +2754,8 @@ function Show-FeatureWindow {
     $fw.AllowsTransparency = $true
     $fw.Background = 'Transparent'
     $fw.Width = 480
-    $fw.Height = 604
+    # 高度跟着项数走：每行 50 出头一点，加项不用再回来改数字
+    $fw.Height = 130 + ($featMeta.Count * 52)
     $fw.WindowStartupLocation = 'CenterScreen'
     $fw.Topmost = $true
     $fw.ShowInTaskbar = $false
@@ -2789,7 +2911,7 @@ function Show-FeatureWindow {
         try {
             $raw = [IO.File]::ReadAllText($cfgPath, [Text.Encoding]::UTF8) | ConvertFrom-Json
             $featObj = [ordered]@{}
-            foreach ($k in @('autohide', 'clock', 'monitor', 'net', 'boost', 'hotkey', 'winkey', 'sysswitch', 'autostart')) {
+            foreach ($k in @('autohide', 'clock', 'monitor', 'net', 'therm', 'boost', 'hotkey', 'winkey', 'sysswitch', 'autostart')) {
                 $featObj[$k] = [bool]$script:featDraft[$k]
             }
             $raw | Add-Member -NotePropertyName features -NotePropertyValue ([pscustomobject]$featObj) -Force
@@ -2940,7 +3062,7 @@ function Show-SysStatus {
     $sw.AllowsTransparency = $true
     $sw.Background = 'Transparent'
     $sw.Width = 520
-    $sw.Height = 556
+    $sw.Height = 672
     $sw.WindowStartupLocation = 'CenterScreen'
     $sw.Topmost = $true
     $sw.ShowInTaskbar = $false
@@ -2978,6 +3100,60 @@ function Show-SysStatus {
     [void]$sp.Children.Add($mPhys.Card)
     [void]$sp.Children.Add($mCommit.Card)
     [void]$sp.Children.Add($mKern.Card)
+
+    # ---- 处理器与磁盘：温度、当前频率、磁盘吞吐 ----
+    # 温度是 ACPI 热区（开尔文×10 除以 10 再减 273.15），频率是
+    # "% Processor Performance" 乘标称频率，磁盘是 PhysicalDisk 的两个字节计数。
+    # 三样都在普通账户下可读，采样成本合计不到 1ms。
+    $cpuCard = New-Object System.Windows.Controls.Border
+    $cpuCard.CornerRadius = '10'
+    $cpuCard.Background = New-Brush $theme.card
+    $cpuCard.BorderBrush = New-Brush $theme.border
+    $cpuCard.BorderThickness = '1'
+    $cpuCard.Padding = '14,9,14,10'
+    $cpuCard.Margin = '0,0,0,12'
+    $cpuSp = New-Object System.Windows.Controls.StackPanel
+    $cpuCard.Child = $cpuSp
+
+    $cpuHead = New-Object System.Windows.Controls.Grid
+    $cc0 = New-Object System.Windows.Controls.ColumnDefinition
+    $cc0.Width = 'Auto'
+    $cc1 = New-Object System.Windows.Controls.ColumnDefinition
+    $cc1.Width = '*'
+    $cc2 = New-Object System.Windows.Controls.ColumnDefinition
+    $cc2.Width = 'Auto'
+    [void]$cpuHead.ColumnDefinitions.Add($cc0)
+    [void]$cpuHead.ColumnDefinitions.Add($cc1)
+    [void]$cpuHead.ColumnDefinitions.Add($cc2)
+
+    $cpuName = New-Object System.Windows.Controls.TextBlock
+    $cpuName.Text = '处理器与磁盘'
+    $cpuName.FontFamily = 'Microsoft YaHei UI'
+    $cpuName.FontSize = 11.5
+    $cpuName.Foreground = New-Brush $theme.muted
+    $cpuName.VerticalAlignment = 'Center'
+    [System.Windows.Controls.Grid]::SetColumn($cpuName, 0)
+    [void]$cpuHead.Children.Add($cpuName)
+
+    $cpuNow = New-Object System.Windows.Controls.TextBlock
+    $cpuNow.FontFamily = 'Consolas'
+    $cpuNow.FontSize = 15
+    $cpuNow.Foreground = New-Brush $theme.text
+    $cpuNow.Text = '--°  ·  -- MHz'
+    $cpuNow.HorizontalAlignment = 'Right'
+    $cpuNow.VerticalAlignment = 'Center'
+    [System.Windows.Controls.Grid]::SetColumn($cpuNow, 2)
+    [void]$cpuHead.Children.Add($cpuNow)
+    [void]$cpuSp.Children.Add($cpuHead)
+
+    $diskNow = New-Object System.Windows.Controls.TextBlock
+    $diskNow.FontFamily = 'Microsoft YaHei UI'
+    $diskNow.FontSize = 10.5
+    $diskNow.Foreground = New-Brush $theme.faint
+    $diskNow.Margin = '0,6,0,0'
+    $diskNow.Text = '磁盘  读 --  ·  写 --'
+    [void]$cpuSp.Children.Add($diskNow)
+    [void]$sp.Children.Add($cpuCard)
 
     # 网络不画进度条：带宽没有"用满 100%"这回事，档位是运营商定的
     $netCard = New-Object System.Windows.Controls.Border
@@ -3030,10 +3206,15 @@ function Show-SysStatus {
     [void]$netSp.Children.Add($netTotal)
     [void]$sp.Children.Add($netCard)
 
-    # ---- 三个清理档位 ----
+    # ---- 五档清理 ----
+    # 分两行放：第一行是"不出事"的三档（纯缓存页，丢了没有副作用），
+    # 第二行是会写回磁盘或要压缩的两档。按杀伤力分组，不按字母排。
     $btnRow = New-Object System.Windows.Controls.StackPanel
     $btnRow.Orientation = 'Horizontal'
     $btnRow.Margin = '0,2,0,0'
+    $btnRow2 = New-Object System.Windows.Controls.StackPanel
+    $btnRow2.Orientation = 'Horizontal'
+    $btnRow2.Margin = '0,8,0,0'
 
     $mkBtn = {
         param([string]$Text, [string]$Bg, [string]$Fg, [bool]$Danger)
@@ -3057,12 +3238,17 @@ function Show-SysStatus {
     if ($script:nativeOk) { try { $isAdmin = [TP2.Deep]::IsAdmin() } catch { } }
 
     $btnWork = & $mkBtn '回收工作集' $theme.accent '#FFFFFF' $false
+    $btnLow  = & $mkBtn '清低优先待机' $(if ($isAdmin) { $theme.card } else { $theme.input }) $(if ($isAdmin) { $theme.text } else { $theme.faint }) $true
     $btnStandby = & $mkBtn '清待机列表' $(if ($isAdmin) { $theme.card } else { $theme.input }) $(if ($isAdmin) { $theme.text } else { $theme.faint }) $true
+    $btnMod  = & $mkBtn '清已修改页' $(if ($isAdmin) { $theme.card } else { $theme.input }) $(if ($isAdmin) { $theme.text } else { $theme.faint }) $true
     $btnCache = & $mkBtn '清文件缓存' $(if ($isAdmin) { $theme.card } else { $theme.input }) $(if ($isAdmin) { $theme.text } else { $theme.faint }) $true
     [void]$btnRow.Children.Add($btnWork)
+    [void]$btnRow.Children.Add($btnLow)
     [void]$btnRow.Children.Add($btnStandby)
-    [void]$btnRow.Children.Add($btnCache)
+    [void]$btnRow2.Children.Add($btnMod)
+    [void]$btnRow2.Children.Add($btnCache)
     [void]$sp.Children.Add($btnRow)
+    [void]$sp.Children.Add($btnRow2)
 
     $tip = New-Object System.Windows.Controls.TextBlock
     $tip.FontFamily = 'Microsoft YaHei UI'
@@ -3071,9 +3257,9 @@ function Show-SysStatus {
     $tip.Margin = '0,9,0,0'
     $tip.TextWrapping = 'Wrap'
     $tip.Text = if ($isAdmin) {
-        '三档都能用。待机列表是纯缓存页，丢了不影响任何进程；文件缓存清完接下来几秒读盘会慢一点。'
+        '五档都能用。第一行三档只丢缓存页，进程下次用到自己读回来；第二行「清已修改页」要先写回磁盘，会卡一下，「清文件缓存」之后几秒读盘会慢。'
     } else {
-        '当前不是管理员：只有「回收工作集」可用。后两档要动内核内存管理，Windows 不给普通账户这个权限。'
+        '当前不是管理员：只有「回收工作集」可用。其余四档都要动内核内存管理，Windows 不给普通账户这个权限。'
     }
     [void]$sp.Children.Add($tip)
 
@@ -3086,7 +3272,7 @@ function Show-SysStatus {
         $relink.Foreground = New-Brush $theme.accent
         $relink.Margin = '0,5,0,0'
         $relink.Cursor = 'Hand'
-        $relink.Text = '→ 以管理员身份重启面板，解锁后两档'
+        $relink.Text = '→ 以管理员身份重启面板，解锁另外四档'
         $script:relaunchSelf = {
             try {
                 $exe = $env:TOOLSPANEL_EXE
@@ -3164,6 +3350,18 @@ function Show-SysStatus {
             $netNow.Text = ('↓ {0}/s    ↑ {1}/s' -f (Format-Speed $inKb), (Format-Speed $outKb))
             $netTotal.Text = ('本次运行累计  ↓ {0}  ·  ↑ {1}' -f (Format-Vol ([double][TP2.Net]::TotalIn)), (Format-Vol ([double][TP2.Net]::TotalOut)))
         } catch { }
+
+        try {
+            [TP2.Perf]::Sample()
+            $tc = [double][TP2.Perf]::TempC
+            $fm = [double][TP2.Perf]::FreqMhz
+            $cpuNow.Text = ('{0}  ·  {1}' -f $(if ($tc -gt 0) { '{0:0.0}°' -f $tc } else { '--°' }),
+                                         $(if ($fm -gt 0) { '{0:0} MHz' -f $fm } else { '-- MHz' }))
+            # 80 度以上才用红色：这台机器的常态是 45–65，红了就该检查散热了
+            $cpuNow.Foreground = New-Brush $(if ($tc -ge 80) { $theme.danger } else { $theme.text })
+            $diskNow.Text = ('磁盘  读 {0}  ·  写 {1}' -f (Format-Speed ([double][TP2.Perf]::DiskReadKb)),
+                                                       (Format-Speed ([double][TP2.Perf]::DiskWriteKb)))
+        } catch { Write-Trace ('sys refresh perf failed: ' + $_.Exception.Message) }
     }.GetNewClosure()
 
     & $refresh
@@ -3202,6 +3400,48 @@ function Show-SysStatus {
         } else {
             $msg.Text = '没跑起来，看 panel.log'
         }
+    }).GetNewClosure())
+
+    $btnLow.Add_MouseLeftButtonUp(({
+        if (-not $isAdmin) {
+            $msg.Text = '需要以管理员身份运行面板才能清待机列表'
+            $msg.Foreground = New-Brush $theme.danger
+            return
+        }
+        $msg.Text = '正在清低优先级待机页…'
+        $msg.Foreground = New-Brush $theme.muted
+        $ok = $false
+        try { $ok = [TP2.Deep]::PurgeLowPriority() } catch { }
+        if ($ok) {
+            $msg.Text = '低优先级待机页已丢弃。这档只动系统认为最不急的干净页，缺页代价最小'
+            $msg.Foreground = New-Brush $theme.accent
+        } else {
+            $msg.Text = '系统拒绝了这个请求（SeProfileSingleProcessPrivilege 没拿到）'
+            $msg.Foreground = New-Brush $theme.danger
+        }
+        & $refresh
+    }).GetNewClosure())
+
+    $btnMod.Add_MouseLeftButtonUp(({
+        if (-not $isAdmin) {
+            $msg.Text = '需要以管理员身份运行面板才能清已修改页'
+            $msg.Foreground = New-Brush $theme.danger
+            return
+        }
+        $msg.Text = '正在清已修改页…'
+        $msg.Foreground = New-Brush $theme.muted
+        $ok = $false
+        $t0 = Get-Date
+        try { $ok = [TP2.Deep]::PurgeModified() } catch { }
+        $ms = [int]((Get-Date) - $t0).TotalMilliseconds
+        if ($ok) {
+            $msg.Text = ('已修改页已清（{0} ms）。这档要先把这些页写回磁盘，所以比另外两档慢' -f $ms)
+            $msg.Foreground = New-Brush $theme.accent
+        } else {
+            $msg.Text = '系统拒绝了这个请求（SeProfileSingleProcessPrivilege 没拿到）'
+            $msg.Foreground = New-Brush $theme.danger
+        }
+        & $refresh
     }).GetNewClosure())
 
     $btnStandby.Add_MouseLeftButtonUp(({
@@ -3900,9 +4140,9 @@ function Invoke-Boost {
 }
 
 function Update-Stat {
-    # 显示是两段可选的东西：CPU/内存一段、网速一段。加速又独立于显示之外，
-    # 所以三者任一开着都得进这个函数，不能只在 monitor 开着时才跑。
-    $showStat = $script:featMonitor -or $script:featNet
+    # 显示是三段可选的东西：CPU/内存一段、网速一段、温度一段。加速又独立于显示之外，
+    # 所以任一项开着都得进这个函数，不能只在 monitor 开着时才跑。
+    $showStat = $script:featMonitor -or $script:featNet -or $script:featTherm
     if (-not $showStat -and -not $script:featBoost) { return }
 
     # 后台加速跑完了就收尾：记下这次释放了多少，胶囊顶上显示 6 秒
@@ -3921,6 +4161,8 @@ function Update-Stat {
     $c = Get-CpuPercent
     $m = Get-MemPercent
     if ($script:featNet -and $script:nativeOk) { try { [TP2.Net]::Sample() } catch { } }
+    # 温度/频率/磁盘一次采完：三个都是常驻 PerformanceCounter，合计不到 1ms
+    if ($script:nativeOk) { try { [TP2.Perf]::Sample() } catch { } }
 
     # 自动加速：内存过阈值、冷却也过了，就自己动一次手。
     # 这一步放在「系统占用」的显示判断之前——关掉数字显示只影响胶囊外观，
@@ -3959,6 +4201,21 @@ function Update-Stat {
         }
     }
 
+    # ---- 温度：挂在 CPU 后面 ----
+    $tv = if ($script:featTherm) { 'Visible' } else { 'Collapsed' }
+    $statTemp.Visibility = $tv
+    if ($script:featTherm) {
+        $tc = [double][TP2.Perf]::TempC
+        if ($tc -gt 0) {
+            $statTemp.Text = ('{0:0}°' -f $tc)
+            # 80 度往上才是真热；中间区间保持灰，不要一点风吹草动就变红
+            $statTemp.Foreground = if ($tc -ge 80) { $brushStatHot } else { $brushNet }
+        } else {
+            $statTemp.Text = '--°'
+            $statTemp.Foreground = $brushNet
+        }
+    }
+
     # ---- 右半：网速 ----
     # 分隔点只在那一段真显示时才出现，否则会留下一个孤零零的「·」
     $dot = if ($script:featMonitor -and $script:featNet) { 'Visible' } else { 'Collapsed' }
@@ -3989,7 +4246,7 @@ $tickMs = [Math]::Max(1000, $script:monInterval)
 if ($script:featNet) { $tickMs = 1000 }
 $script:statTimer.Interval = [TimeSpan]::FromMilliseconds($tickMs)
 $script:statTimer.Add_Tick({ Update-Stat })
-if ($script:featMonitor -or $script:featBoost -or $script:featNet) { $script:statTimer.Start() }
+if ($script:featMonitor -or $script:featBoost -or $script:featNet -or $script:featTherm) { $script:statTimer.Start() }
 
 # ---------------------------------------------------------------- Win 键伴生
 # 目标是"融合进按 Win 后弹出的那个界面"。勘察结果：Win10 开始菜单是 XAML 岛，

@@ -24,7 +24,7 @@ $here = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvoca
 # 设了 TOOLSPANEL_HOME 就以它为准；直接跑脚本时该变量为空，行为与原来一致。
 $configRoot = if ($env:TOOLSPANEL_HOME) { $env:TOOLSPANEL_HOME } else { $here }
 $cfgPath = Join-Path $configRoot 'config.json'
-$script:version = '1.4.0'
+$script:version = '1.5.0'
 # 保存后自动重启时置 true，避免关窗回调把「正在退出」误当成用户拖过窗口
 $script:restarting = $false
 
@@ -47,6 +47,16 @@ function New-DefaultConfig {
         closeOnLaunch = $false
         # 直接丢在工具根目录下（没进任何子文件夹）的工具，归到这一组显示
         ungrouped   = '未分组'
+        # 功能开关。每一项都能单独关掉，关掉就等于这个功能不存在：
+        # 只留工具面板本体、其余全关，它就只是一个普通的磁贴启动器。
+        features    = [ordered]@{
+            autohide  = $true    # 屏幕边缘自动隐藏：鼠标离开后沉到屏幕外，只留一条边
+            clock     = $true    # 收起态在胶囊上显示时间
+            hotkey    = $true    # 全局热键
+            autostart = $false   # 开机自启（写 HKCU\...\Run）
+        }
+        # 自动隐藏的细项：探出后停留多久开始下沉、沉下去露多宽、顶部多高算"碰到边"
+        peek        = [ordered]@{ delay = 900; reveal = 6; hotzone = 10 }
         tile        = [ordered]@{ width = 96; height = 104; icon = 34; radius = 11 }
         theme       = [ordered]@{
             background  = '#131317'
@@ -127,6 +137,24 @@ $theme = $cfg.theme
 $tileCfg = $cfg.tile
 $winCfg = $cfg.window
 
+# 功能开关。老配置里没有 features 段时按默认值走，不会因为缺字段就少一块功能。
+function Get-Feat([string]$name, [bool]$fallback = $true) {
+    if ($null -eq $cfg.features) { return $fallback }
+    $prop = $cfg.features.PSObject.Properties[$name]
+    if ($null -eq $prop -or $null -eq $prop.Value) { return $fallback }
+    return [bool]$prop.Value
+}
+$script:featAutohide  = Get-Feat 'autohide'  $true
+$script:featClock     = Get-Feat 'clock'     $true
+$script:featHotkey    = Get-Feat 'hotkey'    $true
+$script:featAutostart = Get-Feat 'autostart' $false
+
+$peekCfg = $cfg.peek
+if ($null -eq $peekCfg) { $peekCfg = [pscustomobject]@{ delay = 900; reveal = 6; hotzone = 10 } }
+$script:peekDelay   = [int]$peekCfg.delay
+$script:peekReveal  = [int]$peekCfg.reveal
+$script:peekHotzone = [int]$peekCfg.hotzone
+
 function New-Brush([string]$hex) {
     $b = New-Object System.Windows.Media.SolidColorBrush ([System.Windows.Media.ColorConverter]::ConvertFromString($hex))
     $b.Freeze()
@@ -134,6 +162,9 @@ function New-Brush([string]$hex) {
 }
 
 $wshell = New-Object -ComObject WScript.Shell
+
+# 光标位置用 WinForms 的 Cursor.Position 取，比自己 P/Invoke GetCursorPos 少一层 out 参数处理
+try { Add-Type -AssemblyName System.Windows.Forms } catch { }
 
 # ---------------------------------------------------------------- 图标缓存
 # 提取图标是启动耗时的大头：每个 .lnk 都要走一次 COM 拿目标路径，再解一次图标。
@@ -393,7 +424,9 @@ $xamlTemplate = @'
         <Grid.ColumnDefinitions>
           <ColumnDefinition Width="Auto"/>
           <ColumnDefinition Width="Auto"/>
+          <ColumnDefinition Width="Auto"/>
           <ColumnDefinition Width="*"/>
+          <ColumnDefinition Width="Auto"/>
           <ColumnDefinition Width="Auto"/>
         </Grid.ColumnDefinitions>
         <Grid Grid.Column="0" Width="18" Height="18" VerticalAlignment="Center">
@@ -413,8 +446,11 @@ $xamlTemplate = @'
         <TextBlock Grid.Column="1" Text="@@TITLE@@" FontFamily="Microsoft YaHei UI" FontSize="13"
                    FontWeight="SemiBold" Foreground="@@FG@@" Margin="9,0,0,0" VerticalAlignment="Center"/>
         <TextBlock x:Name="IslandCount" Grid.Column="2" FontFamily="Microsoft YaHei UI" FontSize="11"
-                   Foreground="@@MUTED@@" Margin="9,1,0,0" VerticalAlignment="Center"/>
-        <TextBlock x:Name="IslandHint" Grid.Column="3" Text="展开 ⌄" FontFamily="Microsoft YaHei UI" FontSize="11"
+                   Foreground="@@MUTED@@" Margin="8,1,0,0" VerticalAlignment="Center"/>
+        <TextBlock x:Name="IslandClock" Grid.Column="4" FontFamily="Consolas" FontSize="12"
+                   Foreground="@@MUTED@@" Margin="0,1,12,0" VerticalAlignment="Center"
+                   Visibility="Collapsed"/>
+        <TextBlock x:Name="IslandHint" Grid.Column="5" Text="展开 ⌄" FontFamily="Microsoft YaHei UI" FontSize="11"
                    Foreground="@@FAINT@@" VerticalAlignment="Center"/>
       </Grid>
     </Border>
@@ -545,7 +581,8 @@ $xamlTemplate = @'
 $wa = [System.Windows.SystemParameters]::WorkArea
 $panelW = [Math]::Min([double]$winCfg.width,  $wa.Width  * [double]$winCfg.maxScreenRatio)
 $panelH = [Math]::Min([double]$winCfg.height, $wa.Height * [double]$winCfg.maxScreenRatio)
-$islandW = 320.0
+# 360 是给「标题 + 计数 + 时钟 + 热键提示」四段并排留的宽度
+$islandW = 360.0
 $islandH = 48.0
 $islandR = 24.0
 # 两态都贴屏幕顶部居中；展开时只向下长、向两侧撑开，顶部不动
@@ -553,6 +590,9 @@ $islandLeft = [Math]::Round($wa.Left + ($wa.Width - $islandW) / 2)
 $islandTop  = [Math]::Round($wa.Top + 10)
 $panelLeft  = [Math]::Round($wa.Left + ($wa.Width - $panelW) / 2)
 $panelTop   = $islandTop
+# 沉下去的位置：往上挪一整个高度，只留 $peekReveal 像素露在屏幕内。
+# 要给窗口留一点余量，否则 WPF 可能把整个窗口夹回屏幕里。
+$islandPeekTop = $wa.Top - $islandH + [Math]::Max(3, $script:peekReveal)
 
 # 胶囊左侧那个 2×2 点阵取各分组配色，一眼能认出是自己那套
 $groupColors = @($cfg.groups | ForEach-Object { [string]$_.color })
@@ -594,6 +634,7 @@ $island    = $win.FindName('IslandBar')
 $panelBox  = $win.FindName('PanelBox')
 $islandCount = $win.FindName('IslandCount')
 $islandHint  = $win.FindName('IslandHint')
+$islandClock = $win.FindName('IslandClock')
 $body   = $win.FindName('Body')
 $search = $win.FindName('Search')
 $hint   = $win.FindName('Hint')
@@ -932,8 +973,9 @@ foreach ($sec in $sections) {
 
 function Update-Counts {
     $countText.Text = [string]$script:total
-    # 胶囊上跟着显示总数，收起时也知道手里有多少东西
-    $islandCount.Text = if ($script:total -gt 0) { '· ' + $script:total + ' 个工具' } else { '' }
+    # 胶囊上只留数字，四位并排时省地方；完整说明放悬停提示里
+    $islandCount.Text = if ($script:total -gt 0) { [string]$script:total } else { '' }
+    $island.ToolTip = '单击展开 · 右键更多' + $(if ($script:total -gt 0) { "`n共 $($script:total) 个工具" } else { '' })
 }
 Update-Counts
 
@@ -1900,6 +1942,75 @@ function Set-WindowFinal([double]$w, [double]$h, [double]$l, [double]$t) {
     $win.BeginAnimation([System.Windows.Window]::TopProperty,   $null)
 }
 
+# ---------------------------------------------------------------- 屏幕边缘隐藏
+# 鼠标离开一会儿之后胶囊不是消失，而是往下沉，只留一条边露在屏幕里；
+# 鼠标碰到屏幕顶边（或者那块边）就滑出来。平时几乎不占视野。
+$script:peekHidden = $false
+$script:peekTarget = $islandTop
+$script:peekLastIn = [Environment]::TickCount
+
+$script:peekSettleTimer = New-Object System.Windows.Threading.DispatcherTimer
+$script:peekSettleTimer.Interval = [TimeSpan]::FromMilliseconds(220)
+$script:peekSettleTimer.Add_Tick({
+    $script:peekSettleTimer.Stop()
+    if ($script:expanded) { return }
+    # 动画结束把值落到本地再摘掉，否则下一帧会跳回动画前的坐标
+    $win.Top = $script:peekTarget
+    $win.BeginAnimation([System.Windows.Window]::TopProperty, $null)
+})
+
+function Peek-To([bool]$hidden) {
+    if ($script:peekHidden -eq $hidden) { return }
+    $script:peekHidden = $hidden
+    $script:peekTarget = if ($hidden) { $islandPeekTop } else { $islandTop }
+    $a = New-Object System.Windows.Media.Animation.DoubleAnimation
+    $a.To = $script:peekTarget
+    $a.Duration = [System.Windows.Duration]::new([TimeSpan]::FromMilliseconds(180))
+    $a.EasingFunction = New-Ease
+    $win.BeginAnimation([System.Windows.Window]::TopProperty, $a)
+    $script:peekSettleTimer.Stop()
+    $script:peekSettleTimer.Start()
+    Write-Trace ('peek: {0} -> {1}' -f ($(if ($hidden) { 'down' } else { 'up' })), $script:peekTarget)
+}
+
+function Unpeek-Now {
+    # 展开前必须先把窗口挪回屏幕内，否则面板是从屏幕外长出来的
+    if (-not $script:peekHidden) { return }
+    $script:peekHidden = $false
+    $script:peekTarget = $islandTop
+    $win.BeginAnimation([System.Windows.Window]::TopProperty, $null)
+    $win.Top = $islandTop
+}
+
+$script:peekTimer = New-Object System.Windows.Threading.DispatcherTimer
+$script:peekTimer.Interval = [TimeSpan]::FromMilliseconds(120)
+$script:peekTimer.Add_Tick({
+    if (-not $script:featAutohide) { return }
+    if ($script:expanded -or $script:animating) { return }
+    if ($script:editing) { return }
+    if ($ctx -and $ctx.IsOpen) { return }
+    if ($islandCtx -and $islandCtx.IsOpen) { return }
+
+    $dpi = [System.Windows.Media.VisualTreeHelper]::GetDpi($win)
+    $pt  = [System.Windows.Forms.Cursor]::Position
+    $px  = $pt.X / $dpi.DpiScaleX
+    $py  = $pt.Y / $dpi.DpiScaleY
+
+    # 碰边判定用 DIP 坐标：Cursor 给的是物理像素，除以缩放才和窗口坐标同一套
+    $inBar = ($px -ge ($win.Left - 2) -and $px -le ($win.Left + $win.ActualWidth + 2) -and
+              $py -ge ($wa.Top - 2) -and $py -le ($win.Top + $win.ActualHeight + 4))
+    $inHot = ($py -le ($wa.Top + $script:peekHotzone) -and
+              $px -ge ($islandLeft - 80) -and $px -le ($islandLeft + $islandW + 80))
+
+    if ($inBar -or $inHot) {
+        $script:peekLastIn = [Environment]::TickCount
+        if ($script:peekHidden) { Peek-To $false }
+    } elseif (-not $script:peekHidden -and
+              ([Environment]::TickCount - $script:peekLastIn) -gt $script:peekDelay) {
+        Peek-To $true
+    }
+})
+
 function Update-Cols {
     if ($script:firstWrap -and $script:firstWrap.ActualWidth -gt 0) {
         $slot = [double]$tileCfg.width + 8
@@ -1920,6 +2031,7 @@ $script:animTimer.Add_Tick({
 
 function Expand-Panel {
     if ($script:expanded -or $script:animating) { return }
+    Unpeek-Now
     $script:animating = $true
     $script:expanded  = $true
     $island.Visibility   = 'Collapsed'
@@ -1968,6 +2080,9 @@ function Collapse-Panel {
         $panelBox.Opacity = 1
         $panelBox.Visibility = 'Collapsed'
         $island.Visibility   = 'Visible'
+        # 刚收起来让胶囊留一会儿：别刚点完工具就沉下去
+        $script:peekHidden = $false
+        $script:peekLastIn = [Environment]::TickCount
         Write-WindowPos
         Write-Trace 'collapsed'
     }
@@ -2000,6 +2115,286 @@ $miQuit.Template   = $miTpl
 $island.ContextMenu = $islandCtx
 $miExpand.Add_Click({ Expand-Panel })
 $miQuit.Add_Click({ $script:quitting = $true; $win.Close() })
+$miFeatures = New-Object System.Windows.Controls.MenuItem
+$miFeatures.Header = '功能开关…'
+$miFeatures.Template = $miTpl
+[void]$islandCtx.Items.Insert(1, $miFeatures)
+
+# ---------------------------------------------------------------- 功能开关
+# 每一项都能单独关掉，关掉就等于这个功能不存在：
+# 只留工具面板本体、其余全关，它就只是一个普通的磁贴启动器。
+$script:featDraft = [ordered]@{
+    autohide  = $script:featAutohide
+    clock     = $script:featClock
+    hotkey    = $script:featHotkey
+    autostart = $script:featAutostart
+}
+
+$featMeta = @(
+    [pscustomobject]@{ Key = 'autohide';  Label = '屏幕边缘隐藏'; Desc = '鼠标离开后胶囊沉到屏幕外，只留一条边；碰到屏幕顶边滑回来' }
+    [pscustomobject]@{ Key = 'clock';     Label = '收起态显示时间'; Desc = '胶囊右侧带一个 HH:mm，每分钟跟系统时间走' }
+    [pscustomobject]@{ Key = 'hotkey';    Label = '全局热键';     Desc = 'Ctrl + Alt + Space，任意窗口下都能唤起或收起' }
+    [pscustomobject]@{ Key = 'autostart'; Label = '开机自启';     Desc = '登录后自动起来一枚胶囊，写 HKCU 的 Run 项，随时可关' }
+)
+$script:toggleRefs = @{}
+
+function Set-Autostart([bool]$on) {
+    try {
+        $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+        if ($on) {
+            $cmd = if ($env:TOOLSPANEL_EXE) { $env:TOOLSPANEL_EXE } else { Join-Path $here 'launch.vbs' }
+            $value = if ($cmd -like '*.vbs') { 'wscript.exe "' + $cmd + '"' } else { '"' + $cmd + '"' }
+            New-ItemProperty -Path $runKey -Name 'ToolsPanel' -Value $value -PropertyType String -Force | Out-Null
+        } else {
+            Remove-ItemProperty -Path $runKey -Name 'ToolsPanel' -ErrorAction SilentlyContinue
+        }
+    } catch {
+        Write-Trace ('autostart failed: ' + $_.Exception.Message)
+    }
+}
+
+function Restart-Panel {
+    $script:restarting = $true
+    try {
+        $vbs = Join-Path $here 'launch.vbs'
+        if ($env:TOOLSPANEL_EXE) {
+            Start-Process -FilePath $env:TOOLSPANEL_EXE | Out-Null
+        } elseif (Test-Path -LiteralPath $vbs) {
+            Start-Process -FilePath 'wscript.exe' -ArgumentList ('"' + $vbs + '"') | Out-Null
+        } else {
+            Start-Process -FilePath 'powershell.exe' -ArgumentList @(
+                '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden',
+                '-File', (Join-Path $here 'panel.ps1')
+            ) | Out-Null
+        }
+    } catch { }
+    $win.Close()
+}
+
+function Set-ToggleVisual([string]$key, [bool]$on) {
+    if (-not $script:toggleRefs) { Write-Trace 'toggleref: null'; return }
+    $ref = $script:toggleRefs[$key]
+    if (-not $ref) { Write-Trace ('toggleref: missing ' + $key); return }
+    $ref.Box.Background = New-Brush ($(if ($on) { $theme.accent } else { '#2A2A36' }))
+    $ref.Knob.HorizontalAlignment = if ($on) { 'Right' } else { 'Left' }
+    $ref.Knob.Background = New-Brush ($(if ($on) { '#FFFFFF' } else { '#6B6B7C' }))
+}
+
+function Show-FeatureWindow {
+    $fw = New-Object System.Windows.Window
+    $fw.WindowStyle = 'None'
+    $fw.AllowsTransparency = $true
+    $fw.Background = 'Transparent'
+    $fw.Width = 480
+    $fw.Height = 386
+    $fw.WindowStartupLocation = 'CenterScreen'
+    $fw.Topmost = $true
+    $fw.ShowInTaskbar = $false
+
+    $card = New-Object System.Windows.Controls.Border
+    $card.CornerRadius = '16'
+    $card.Background = New-Brush $theme.background
+    $card.BorderBrush = New-Brush $theme.border
+    $card.BorderThickness = '1'
+    $card.Padding = '24,20,24,18'
+    $fw.Content = $card
+
+    $sp = New-Object System.Windows.Controls.StackPanel
+    $card.Child = $sp
+
+    $title = New-Object System.Windows.Controls.TextBlock
+    $title.Text = '功能'
+    $title.FontFamily = 'Microsoft YaHei UI'
+    $title.FontSize = 17
+    $title.FontWeight = 'SemiBold'
+    $title.Foreground = New-Brush $theme.text
+    [void]$sp.Children.Add($title)
+
+    $sub = New-Object System.Windows.Controls.TextBlock
+    $sub.Text = '每一项都能单独关掉。只留工具面板时，它就只是一个磁贴启动器。'
+    $sub.FontFamily = 'Microsoft YaHei UI'
+    $sub.FontSize = 11.5
+    $sub.Foreground = New-Brush $theme.muted
+    $sub.Margin = '0,6,0,16'
+    $sub.TextWrapping = 'Wrap'
+    [void]$sp.Children.Add($sub)
+
+    foreach ($m in $featMeta) {
+        $row = New-Object System.Windows.Controls.Grid
+        $row.Margin = '0,0,0,12'
+        $row.Background = New-Brush '#00FFFFFF'
+        $row.Tag = 'noDrag'
+        $c0 = New-Object System.Windows.Controls.ColumnDefinition
+        $c0.Width = 'Auto'   # 左侧 2 像素强调条，开关打开时亮
+        $c1 = New-Object System.Windows.Controls.ColumnDefinition
+        $c1.Width = '*'
+        $c2 = New-Object System.Windows.Controls.ColumnDefinition
+        $c2.Width = 'Auto'
+        [void]$row.ColumnDefinitions.Add($c0)
+        [void]$row.ColumnDefinitions.Add($c1)
+        [void]$row.ColumnDefinitions.Add($c2)
+
+        $bar = New-Object System.Windows.Controls.Border
+        $bar.Width = 2
+        $bar.CornerRadius = '1'
+        $bar.Margin = '0,3,10,3'
+        $bar.Background = New-Brush ($(if ($script:featDraft[$m.Key]) { $theme.accent } else { '#00FFFFFF' }))
+        [System.Windows.Controls.Grid]::SetColumn($bar, 0)
+        [void]$row.Children.Add($bar)
+
+        $txt = New-Object System.Windows.Controls.StackPanel
+        $lb = New-Object System.Windows.Controls.TextBlock
+        $lb.Text = $m.Label
+        $lb.FontFamily = 'Microsoft YaHei UI'
+        $lb.FontSize = 13
+        $lb.Foreground = New-Brush $theme.text
+        [void]$txt.Children.Add($lb)
+        $ds = New-Object System.Windows.Controls.TextBlock
+        $ds.Text = $m.Desc
+        $ds.FontFamily = 'Microsoft YaHei UI'
+        $ds.FontSize = 10.5
+        $ds.Foreground = New-Brush $theme.muted
+        $ds.Margin = '0,3,0,0'
+        $ds.TextWrapping = 'Wrap'
+        [void]$txt.Children.Add($ds)
+        [System.Windows.Controls.Grid]::SetColumn($txt, 1)
+        [void]$row.Children.Add($txt)
+
+        $box = New-Object System.Windows.Controls.Border
+        $box.Width = 38
+        $box.Height = 21
+        $box.CornerRadius = '11'
+        $box.VerticalAlignment = 'Center'
+        $box.Cursor = 'Hand'
+        $box.Tag = 'noDrag'
+        $knob = New-Object System.Windows.Controls.Border
+        $knob.Width = 17
+        $knob.Height = 17
+        $knob.CornerRadius = '9'
+        $knob.Margin = '2'
+        $knob.VerticalAlignment = 'Center'
+        $box.Child = $knob
+        [System.Windows.Controls.Grid]::SetColumn($box, 2)
+        [void]$row.Children.Add($box)
+
+        $script:toggleRefs[$m.Key] = @{ Box = $box; Knob = $knob; Bar = $bar }
+        Set-ToggleVisual $m.Key ([bool]$script:featDraft[$m.Key])
+
+        $key = [string]$m.Key
+        # GetNewClosure 是必须的：不复制的话所有开关的事件都指向同一个 $key，
+        # 循环结束后它只剩最后一项，点哪个都改到最后一行。
+        # 局部别名：闭包里 $script: 前缀在部分宿主（脚本被 exe 内嵌执行）下解析不到，
+        # 直接捕获引用对象最稳——OrderedDictionary / Hashtable 是引用类型，改的是同一份。
+        $draft = $script:featDraft
+        $refs = $script:toggleRefs
+        $toggle = {
+            try {
+                $draft[$key] = -not $draft[$key]
+                Set-ToggleVisual $key ([bool]$draft[$key])
+                $refs[$key].Bar.Background =
+                    New-Brush ($(if ($draft[$key]) { $theme.accent } else { '#00FFFFFF' }))
+                Write-Trace ('feat toggle: {0}={1}' -f $key, $draft[$key])
+            } catch {
+                Write-Trace ('feat toggle error: ' + $_.Exception.Message)
+            }
+        }.GetNewClosure()
+        # 只绑在整行上：开关是行的子元素，点开关会冒泡到行。
+        # 两边都绑会让一次点击跑两遍，等于没切换。
+        $row.Add_MouseLeftButtonUp($toggle)
+
+        [void]$sp.Children.Add($row)
+    }
+
+    $foot = New-Object System.Windows.Controls.StackPanel
+    $foot.Orientation = 'Horizontal'
+    $foot.HorizontalAlignment = 'Right'
+    $foot.Margin = '0,8,0,0'
+
+    $cancel = New-Object System.Windows.Controls.Border
+    $cancel.CornerRadius = '9'
+    $cancel.Padding = '16,7'
+    $cancel.Margin = '0,0,8,0'
+    $cancel.Background = New-Brush $theme.card
+    $cancel.Cursor = 'Hand'
+    $cancel.Tag = 'noDrag'
+    $ct = New-Object System.Windows.Controls.TextBlock
+    $ct.Text = '关闭'
+    $ct.FontFamily = 'Microsoft YaHei UI'
+    $ct.FontSize = 12
+    $ct.Foreground = New-Brush $theme.muted
+    $cancel.Child = $ct
+    $cancel.Add_MouseLeftButtonUp({ $fw.Close() })
+    [void]$foot.Children.Add($cancel)
+
+    $save = New-Object System.Windows.Controls.Border
+    $save.CornerRadius = '9'
+    $save.Padding = '18,7'
+    $save.Background = New-Brush $theme.accent
+    $save.Cursor = 'Hand'
+    $save.Tag = 'noDrag'
+    $st = New-Object System.Windows.Controls.TextBlock
+    $st.Text = '保存并应用'
+    $st.FontFamily = 'Microsoft YaHei UI'
+    $st.FontSize = 12
+    $st.Foreground = New-Brush '#FFFFFF'
+    $save.Child = $st
+    $save.Add_MouseLeftButtonUp({
+        try {
+            $raw = [IO.File]::ReadAllText($cfgPath, [Text.Encoding]::UTF8) | ConvertFrom-Json
+            $featObj = [ordered]@{}
+            foreach ($k in @('autohide', 'clock', 'hotkey', 'autostart')) {
+                $featObj[$k] = [bool]$script:featDraft[$k]
+            }
+            $raw | Add-Member -NotePropertyName features -NotePropertyValue ([pscustomobject]$featObj) -Force
+            [IO.File]::WriteAllText($cfgPath, ($raw | ConvertTo-Json -Depth 10), (New-Object Text.UTF8Encoding $false))
+            Write-Trace ('feat saved: ' + ($featObj | ConvertTo-Json -Compress))
+        } catch {
+            Write-Trace ('save features failed: ' + $_.Exception.Message)
+        }
+        try { Set-Autostart ([bool]$script:featDraft['autostart']) } catch { }
+        $fw.Close()
+        Restart-Panel
+    })
+    [void]$foot.Children.Add($save)
+
+    [void]$sp.Children.Add($foot)
+
+    # 空白处可以拖动窗口，Esc 关掉。
+    # 注意：整卡 DragMove 会吃掉开关的 MouseUp，所以碰到带 noDrag 标记的行/开关就跳过拖动。
+    $card.Add_MouseLeftButtonDown({
+        param($s, $e)
+        $node = $e.OriginalSource
+        while ($node -and $node -ne $card) {
+            if ("$($node.Tag)" -eq 'noDrag') { return }
+            $node = [System.Windows.Media.VisualTreeHelper]::GetParent($node)
+        }
+        try { $fw.DragMove() } catch { }
+    })
+    $fw.Add_PreviewKeyDown({ param($s, $e) if ($e.Key -eq 'Escape') { $fw.Close(); $e.Handled = $true } })
+    $fw.Add_ContentRendered({
+        try { $fw.Activate() | Out-Null; $fw.Focus() | Out-Null } catch { }
+        Write-Trace ('featwin shown {0}x{1} at {2},{3}' -f $fw.ActualWidth, $fw.ActualHeight, $fw.Left, $fw.Top)
+        Write-Trace ('featwin refs={0} draft={1}' -f $script:toggleRefs.Count, $script:featDraft.Count)
+    })
+    [void]$fw.ShowDialog()
+}
+$miFeatures.Add_Click({ Show-FeatureWindow })
+
+# ---------------------------------------------------------------- 收起态时钟
+# 关掉时整块 Collapsed，不留空位；开着每分钟跟一次系统时间（10 秒检查一次够用，也不费电）
+function Update-Clock {
+    if ($script:featClock) {
+        $islandClock.Visibility = 'Visible'
+        $islandClock.Text = (Get-Date).ToString('HH:mm')
+    } else {
+        $islandClock.Visibility = 'Collapsed'
+    }
+}
+Update-Clock
+$script:clockTimer = New-Object System.Windows.Threading.DispatcherTimer
+$script:clockTimer.Interval = [TimeSpan]::FromSeconds(10)
+$script:clockTimer.Add_Tick({ Update-Clock })
+$script:clockTimer.Start()
 Write-Trace 'island ready'
 
 # ---------------------------------------------------------------- 全局热键
@@ -2016,6 +2411,12 @@ try {
 
 # 必须等窗口有 HWND 才能注册（ShowDialog 之前句柄是 0），所以在 ContentRendered 里调
 function Register-Hotkey {
+    if (-not $script:featHotkey) {
+        $islandHint.Text = '展开 ⌄'
+        $islandHint.Foreground = New-Brush $theme.faint
+        Write-Trace 'hotkey: disabled by feature'
+        return
+    }
     if (-not $script:hkTry) { $script:hkTry = 0 }
     $script:hkTry++
     try {
@@ -2087,7 +2488,18 @@ $win.Add_ContentRendered({
     $win.Activate() | Out-Null
     # 常驻顶部：别的程序一弹窗就把胶囊压住的话，用户会以为它没了
     $win.Topmost = $true
+    # 边缘隐藏的轮询只在功能开着时才跑
+    if ($script:featAutohide) {
+        $script:peekLastIn = [Environment]::TickCount
+        $script:peekTimer.Start()
+    }
     Write-WindowPos
+    # 调试用：设 TP_SHOWFEAT=1 启动时直接弹出功能窗，方便截图核对
+    if ($env:TP_SHOWFEAT) {
+        $win.Dispatcher.BeginInvoke([Action]{
+            try { Show-FeatureWindow } catch { Write-Trace ('featwin error: ' + $_.Exception.Message) }
+        }, [System.Windows.Threading.DispatcherPriority]::Background) | Out-Null
+    }
 })
 
 # 失焦就把面板收回胶囊。给 150ms 缓冲——点工具启动、拉出右键菜单都会让窗口瞬间失焦，
